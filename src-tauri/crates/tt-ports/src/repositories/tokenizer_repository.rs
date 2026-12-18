@@ -45,4 +45,8 @@ pub trait TokenizerRepository: Send + Sync {
         suffixes: &[String],
         stop_at: Option<usize>,
     ) -> Result<Estimated<Vec<usize>>, DomainError>;
+
+    /// Releases cached in-memory tokenizers so the OS can reclaim memory under pressure.
+    /// Tokenizers will be reloaded lazily from cached artifacts on the next call.
+    fn evict_cached(&self) {}
 }

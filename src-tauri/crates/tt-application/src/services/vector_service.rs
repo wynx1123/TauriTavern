@@ -55,6 +55,10 @@ impl VectorService {
         }
     }
 
+    pub async fn release_resources(&self) {
+        self.vector_repository.release_resources().await;
+    }
+
     /// KoboldCpp inserts and queries consume vectors already computed by `koboldcpp-embed`.
     pub fn resolve_user_endpoint(
         &self,

@@ -10,6 +10,8 @@ pub mod ios_share_sheet;
 #[cfg(target_os = "ios")]
 pub mod ios_ui;
 #[cfg(target_os = "ios")]
+pub mod ios_memory_lifecycle;
+#[cfg(target_os = "ios")]
 pub mod ios_window_layout;
 pub mod ipc;
 pub mod lan_discovery;

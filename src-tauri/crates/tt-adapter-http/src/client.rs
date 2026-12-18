@@ -3,16 +3,24 @@
 //! - an HTTP/2 connection that receives nothing for 30 seconds sends a PING;
 //! - a connection whose peer has been silent for about five minutes is dead.
 
+#[cfg(not(target_os = "ios"))]
 use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::{Client, ClientBuilder, Error};
 
+#[cfg(not(target_os = "ios"))]
 use crate::dns::Ipv4First;
 
 const KEEPALIVE_IDLE: Duration = Duration::from_secs(15);
+#[cfg(target_os = "ios")]
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+#[cfg(not(target_os = "ios"))]
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 // Windows fixes the probe count at 10, so the interval alone sets the limit there.
+#[cfg(target_os = "ios")]
+const KEEPALIVE_PROBES: u32 = 3;
+#[cfg(not(target_os = "ios"))]
 const KEEPALIVE_PROBES: u32 = 10;
 
 #[cfg(target_os = "android")]
@@ -35,7 +43,6 @@ macro_rules! with_transport_rules {
         let builder = $builder
             .user_agent($product_user_agent)
             .pool_max_idle_per_host(0)
-            .dns_resolver(Arc::new(Ipv4First))
             .tcp_keepalive(KEEPALIVE_IDLE)
             .tcp_keepalive_interval(KEEPALIVE_INTERVAL)
             .tcp_keepalive_retries(KEEPALIVE_PROBES)
@@ -43,6 +50,10 @@ macro_rules! with_transport_rules {
             .http2_keep_alive_timeout(KEEPALIVE_INTERVAL * KEEPALIVE_PROBES)
             // hyper counts an unpooled connection as idle once its response headers arrive.
             .http2_keep_alive_while_idle(true);
+        // On iOS, respect system DNS ordering so IPv6-only/NAT64 cellular and VPN TUN
+        // networks do not stall on IPv4-first fallbacks.
+        #[cfg(not(target_os = "ios"))]
+        let builder = builder.dns_resolver(Arc::new(Ipv4First));
         #[cfg(any(target_os = "android", target_os = "linux"))]
         let builder = builder.tcp_user_timeout(KEEPALIVE_INTERVAL * KEEPALIVE_PROBES);
         #[cfg(target_os = "android")]

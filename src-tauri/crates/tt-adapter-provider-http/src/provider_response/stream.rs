@@ -2,6 +2,8 @@
 //! newline-delimited JSON yields each line. Reading stops without error once `cancel` turns `true`.
 
 use std::future::Future;
+#[cfg(target_os = "ios")]
+use std::time::Duration;
 
 use reqwest::Response;
 
@@ -111,18 +113,65 @@ async fn until_cancelled(
 
 /// Calls `on_line` for every complete line of the body and returns the bytes after the last line
 /// break.
+#[cfg(target_os = "ios")]
+const IOS_FIRST_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+#[cfg(target_os = "ios")]
+const IOS_NEXT_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+
+async fn next_stream_chunk(
+    response: &mut Response,
+    endpoint: &reqwest::Url,
+    received_any_chunk: bool,
+) -> Result<Option<bytes::Bytes>, DomainError> {
+    #[cfg(target_os = "ios")]
+    {
+        let idle_limit = if received_any_chunk {
+            IOS_NEXT_CHUNK_IDLE_TIMEOUT
+        } else {
+            IOS_FIRST_CHUNK_IDLE_TIMEOUT
+        };
+        match tokio::time::timeout(idle_limit, response.chunk()).await {
+            Ok(result) => result.map_err(|error| upstream::body_failure(error, endpoint).into()),
+            Err(_) => {
+                let sanitized = upstream::sanitize_endpoint(endpoint);
+                tracing::warn!(
+                    endpoint = %sanitized,
+                    received_any_chunk,
+                    idle_limit_secs = idle_limit.as_secs(),
+                    "upstream stream idle timeout on iOS"
+                );
+                Err(tt_domain::models::upstream_failure::UpstreamFailure::network(
+                    tt_domain::models::upstream_failure::UPSTREAM_NETWORK_TIMEOUT,
+                    Some(sanitized),
+                    "tauritavern.error.network.timeout",
+                )
+                .into())
+            }
+        }
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = received_any_chunk;
+        response
+            .chunk()
+            .await
+            .map_err(|error| upstream::body_failure(error, endpoint).into())
+    }
+}
+
 async fn consume_lines(
     mut response: Response,
     on_line: &mut impl FnMut(&[u8]) -> Result<(), DomainError>,
 ) -> Result<Vec<u8>, DomainError> {
     let endpoint = response.url().clone();
     let mut buffer = Vec::<u8>::new();
+    let mut received_any_chunk = false;
 
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| upstream::body_failure(error, &endpoint))?
-    {
+    while let Some(chunk) = next_stream_chunk(&mut response, &endpoint, received_any_chunk).await? {
+        if chunk.is_empty() {
+            continue;
+        }
+        received_any_chunk = true;
         buffer.extend_from_slice(&chunk);
         drain_lines(&mut buffer, on_line)?;
     }

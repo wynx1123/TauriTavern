@@ -14,6 +14,9 @@ pub(crate) fn resolve_open_options(
         sync_mode: SyncMode::Normal,
         load_text_index: true,
         auto_build_quiver: true,
+        #[cfg(target_os = "ios")]
+        memory_limit_mb: 64,
+        #[cfg(not(target_os = "ios"))]
         memory_limit_mb: 0,
     };
     let base = current.unwrap_or(&defaults);

@@ -147,6 +147,18 @@ export function dropParkedManagedIframe(id) {
 }
 
 /**
+ * Drops all parked iframes immediately (used on iOS background/memory-warning trim).
+ * @returns {number} Number of evicted parked iframes.
+ */
+export function clearAllParkedManagedIframes() {
+    const ids = [...parkedById.keys()];
+    for (const id of ids) {
+        dropParkedManagedIframe(id);
+    }
+    return ids.length;
+}
+
+/**
  * Returns the current number of parked iframes.
  * @returns {number}
  */

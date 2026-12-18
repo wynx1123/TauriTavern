@@ -1,0 +1,52 @@
+name: iOS background reliability check
+
+on:
+  push:
+    branches:
+      - fix/ios-background-generation-reliability
+
+permissions:
+  contents: read
+
+jobs:
+  ios-check:
+    name: iOS Rust check and regression tests
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust and iOS target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Check iOS target
+        run: >-
+          cargo check
+          --manifest-path src-tauri/Cargo.toml
+          -p tauritavern
+          --target aarch64-apple-ios
+          --no-default-features
+
+      - name: Run focused Rust regression tests
+        run: >-
+          cargo test
+          --manifest-path src-tauri/Cargo.toml
+          -p tt-adapter-vector
+          -p tt-application
+          -p tt-adapter-provider-http
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run lifecycle regression tests
+        run: node --test tests/lifecycle-flush-service.test.mjs
+
+      - name: Check Rust crate boundaries
+        run: node scripts/check-rust-crate-boundaries.mjs

@@ -1,12 +1,17 @@
 // @ts-check
 
 import { getCurrentWindow, listen } from '../../../../tauri-bridge.js';
+import { clearAllParkedManagedIframes } from '../../adapters/embedded-runtime/managed-iframe-parking-lot.js';
 
 /**
  * @typedef {(reason: string) => unknown | Promise<unknown>} LifecycleFlushHandler
  */
 
 export const TAURI_GRACEFUL_EXIT_EVENT = 'tauritavern-graceful-exit-requested';
+export const TAURI_IOS_BACKGROUND_TRIM_EVENT = 'tauritavern-ios-background-trim';
+export const TAURI_IOS_MEMORY_WARNING_EVENT = 'tauritavern-ios-memory-warning';
+export const TAURI_IOS_FOREGROUND_RESUME_EVENT = 'tauritavern-ios-foreground-resume';
+const BACKGROUND_SUSPENDED_CLASS = 'tt-bg-suspended';
 
 /**
  * @param {{
@@ -29,6 +34,7 @@ export function createLifecycleFlushService({
     /** @type {(() => void) | null} */
     let nativeExitUnlisten = null;
     let nativeExitPending = false;
+    let nativeExitInstallVersion = 0;
 
     /**
      * @param {string} name
@@ -94,15 +100,35 @@ export function createLifecycleFlushService({
         logger.error(`Lifecycle flush failed: ${reason}`, error);
     });
 
-    const onPageHide = () => flushInBackground('pagehide');
+    const applyBackgroundMemoryTrim = () => {
+        clearAllParkedManagedIframes();
+        if (typeof document !== 'undefined' && document.documentElement) {
+            document.documentElement.classList.add(BACKGROUND_SUSPENDED_CLASS);
+        }
+    };
+
+    const restoreForegroundVisuals = () => {
+        if (typeof document !== 'undefined' && document.documentElement) {
+            document.documentElement.classList.remove(BACKGROUND_SUSPENDED_CLASS);
+        }
+    };
+
+    const onPageHide = () => {
+        applyBackgroundMemoryTrim();
+        flushInBackground('pagehide');
+    };
     const onBeforeUnload = () => flushInBackground('beforeunload');
     const onVisibilityChange = () => {
         if (documentObject.visibilityState === 'hidden') {
+            applyBackgroundMemoryTrim();
             flushInBackground('visibilitychange:hidden');
+        } else if (documentObject.visibilityState === 'visible') {
+            restoreForegroundVisuals();
         }
     };
 
     function installNativeExitHandler() {
+        const installVersion = ++nativeExitInstallVersion;
         void listenNative(TAURI_GRACEFUL_EXIT_EVENT, async () => {
             if (nativeExitPending) {
                 return;
@@ -117,7 +143,7 @@ export function createLifecycleFlushService({
                 logger.error('Lifecycle flush failed; keeping the app open', error);
             }
         }).then(/** @param {() => void} unlisten */ unlisten => {
-            if (installed) {
+            if (installed && installVersion === nativeExitInstallVersion) {
                 nativeExitUnlisten = unlisten;
             } else {
                 unlisten();
@@ -145,11 +171,13 @@ export function createLifecycleFlushService({
         }
 
         installed = false;
+        nativeExitInstallVersion += 1;
         windowObject.removeEventListener('pagehide', onPageHide);
         windowObject.removeEventListener('beforeunload', onBeforeUnload);
         documentObject.removeEventListener('visibilitychange', onVisibilityChange);
         nativeExitUnlisten?.();
         nativeExitUnlisten = null;
+        restoreForegroundVisuals();
         nativeExitPending = false;
     }
 
@@ -187,6 +215,82 @@ export function flushLifecycleState(reason) {
     return getDefaultService().flush(reason);
 }
 
+export function createIosLifecycleListenerInstaller({ listen: listenNative, handlers }) {
+    let desired = false;
+    let installed = false;
+    let version = 0;
+    /** @type {Promise<void> | null} */
+    let installPromise = null;
+    /** @type {Array<() => void>} */
+    let unlistens = [];
+
+    function uninstall() {
+        desired = false;
+        installed = false;
+        version += 1;
+        installPromise = null;
+        const active = unlistens;
+        unlistens = [];
+        for (const unlisten of active) {
+            try { unlisten(); } catch { /* stale listener cleanup is best effort */ }
+        }
+    }
+
+    function install() {
+        desired = true;
+        if (installed || installPromise) return;
+        const installVersion = ++version;
+        const pending = Promise.allSettled(handlers.map(([event, callback]) =>
+            listenNative(event, async () => {
+                if (desired && installed && version === installVersion) callback();
+            }),
+        )).then(results => {
+            const registered = results
+                .filter(result => result.status === 'fulfilled' && typeof result.value === 'function')
+                .map(result => result.value);
+            const succeeded = registered.length === handlers.length;
+            if (desired && version === installVersion && succeeded) {
+                unlistens = registered;
+                installed = true;
+                return;
+            }
+            for (const unlisten of registered) {
+                try { unlisten(); } catch { /* partial/stale install rollback */ }
+            }
+        }).finally(() => {
+            if (version === installVersion) installPromise = null;
+        });
+        installPromise = pending;
+    }
+
+    return { install, uninstall, isInstalled: () => installed };
+}
+
+const iosLifecycleListeners = createIosLifecycleListenerInstaller({
+    listen,
+    handlers: [
+        [TAURI_IOS_BACKGROUND_TRIM_EVENT, () => {
+            clearAllParkedManagedIframes();
+            document.documentElement?.classList.add(BACKGROUND_SUSPENDED_CLASS);
+            void flushLifecycleState('ios:background-trim').catch(() => {});
+        }],
+        [TAURI_IOS_MEMORY_WARNING_EVENT, () => clearAllParkedManagedIframes()],
+        [TAURI_IOS_FOREGROUND_RESUME_EVENT, () => {
+            document.documentElement?.classList.remove(BACKGROUND_SUSPENDED_CLASS);
+        }],
+    ],
+});
+
+export function uninstallIosLifecycleListeners() {
+    iosLifecycleListeners.uninstall();
+}
+
+function installIosLifecycleListeners() {
+    iosLifecycleListeners.install();
+}
+
+
 export function installLifecycleFlushHandlers() {
     getDefaultService().install();
+    installIosLifecycleListeners();
 }

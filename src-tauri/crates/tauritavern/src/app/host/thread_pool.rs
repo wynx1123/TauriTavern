@@ -11,8 +11,12 @@ pub(super) fn configure() {
     let Some(cpus) = device_cpus() else {
         return;
     };
+    #[cfg(target_os = "ios")]
+    let threads = cpus.get().min(2);
+    #[cfg(not(target_os = "ios"))]
+    let threads = cpus.get();
     rayon::ThreadPoolBuilder::new()
-        .num_threads(cpus.get())
+        .num_threads(threads)
         .build_global()
         .expect("the host configures rayon's global pool before anything uses it");
 }

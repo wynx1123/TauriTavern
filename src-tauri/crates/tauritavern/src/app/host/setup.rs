@@ -70,6 +70,9 @@ pub(super) fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Erro
     // alive for runtime settings updates.
     super::window::install_windows_tray(&app_handle, &_main_window)?;
 
+    #[cfg(target_os = "ios")]
+    crate::platform::ios_memory_lifecycle::install(&app_handle);
+
     // 5. Backend initialization loads user settings and builds AppState off the
     // shell critical path.
     spawn_initialization(app_handle, runtime_paths, backend_readiness);

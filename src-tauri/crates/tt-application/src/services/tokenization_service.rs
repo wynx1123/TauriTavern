@@ -25,6 +25,10 @@ impl TokenizationService {
         }
     }
 
+    pub fn evict_cached(&self) {
+        self.tokenizer_repository.evict_cached();
+    }
+
     pub async fn count_openai_tokens_batch(
         &self,
         dto: OpenAiTokenCountBatchRequestDto,

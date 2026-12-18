@@ -138,10 +138,37 @@ fn contains_dns_signal(text: &str) -> bool {
         || text.contains("nodename")
 }
 
+fn contains_transport_interruption_signal(text: &str) -> bool {
+    text.contains("unexpected eof")
+        || text.contains("handshake eof")
+        || text.contains("connection reset")
+        || text.contains("broken pipe")
+        || text.contains("connection aborted")
+        || text.contains("not connected")
+        || text.contains("software caused connection abort")
+}
+
+fn contains_strong_tls_cert_signal(text: &str) -> bool {
+    text.contains("invalid peer certificate")
+        || text.contains("certificate verify failed")
+        || text.contains("unknownissuer")
+        || text.contains("unknownca")
+        || text.contains("bad certificate")
+        || text.contains("certificate has expired")
+        || text.contains("expired certificate")
+        || text.contains("self-signed certificate")
+        || text.contains("self signed certificate")
+}
+
 fn contains_tls_signal(text: &str) -> bool {
+    if contains_strong_tls_cert_signal(text) {
+        return true;
+    }
+    if contains_transport_interruption_signal(text) {
+        return false;
+    }
     text.contains("tls")
         || text.contains("certificate")
-        || text.contains("cert")
         || text.contains("rustls")
         || text.contains("invalid peer")
 }
@@ -193,5 +220,22 @@ mod tests {
     #[test]
     fn source_chain_text_excludes_top_level_reqwest_display() {
         assert_eq!(source_chain_text(&TopError), "connection refused");
+    }
+
+    #[test]
+    fn tls_handshake_eof_is_not_classified_as_certificate_error() {
+        assert!(!super::contains_tls_signal(
+            "tls handshake eof: unexpected eof"
+        ));
+        assert!(!super::contains_tls_signal(
+            "rustls error: connection reset by peer"
+        ));
+        assert!(super::contains_tls_signal(
+            "invalid peer certificate: unknownissuer"
+        ));
+        assert!(super::contains_tls_signal(
+            "certificate verify failed: connection reset by peer"
+        ));
+        assert!(!super::contains_tls_signal("concert host unreachable"));
     }
 }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use sha2::{Digest, Sha256};
-use tokio::sync::OnceCell;
+use tokio::sync::{Mutex, RwLock, OwnedRwLockReadGuard};
 
 use tt_domain::errors::DomainError;
 use tt_ports::repositories::vector_repository::{
@@ -18,58 +18,85 @@ const SCOPES: TableDefinition<&str, u32> = TableDefinition::new("scopes_v1");
 
 pub struct RedbVectorRepository {
     database_path: PathBuf,
-    database: OnceCell<Arc<Database>>,
+    /// Coordinates in-flight blocking operations (read lease) against
+    /// `release_resources` (write lease) so no two `Database` handles can
+    /// overlap on the same file lock.
+    lifecycle: Arc<RwLock<()>>,
+    /// Serializes database opens even if a caller is cancelled while the blocking
+    /// open worker is still running.
+    database_open: Arc<Mutex<()>>,
+    database: RwLock<Option<Arc<Database>>>,
 }
 
 impl RedbVectorRepository {
     pub fn new(database_path: PathBuf) -> Self {
         Self {
             database_path,
-            database: OnceCell::new(),
+            lifecycle: Arc::new(RwLock::new(())),
+            database_open: Arc::new(Mutex::new(())),
+            database: RwLock::new(None),
         }
     }
 
-    async fn database(&self) -> Result<Arc<Database>, DomainError> {
-        let database_path = self.database_path.clone();
-        self.database
-            .get_or_try_init(|| async move {
-                tokio::task::spawn_blocking(move || {
-                    if let Some(parent) = database_path.parent() {
-                        std::fs::create_dir_all(parent).map_err(|error| {
-                            storage_error("create vector storage directory", error)
-                        })?;
-                    }
+    async fn database(
+        &self,
+        lease: OwnedRwLockReadGuard<()>,
+    ) -> Result<(Arc<Database>, OwnedRwLockReadGuard<()>), DomainError> {
+        if let Some(existing) = self.database.read().await.as_ref() {
+            return Ok((existing.clone(), lease));
+        }
 
-                    let database = Database::create(&database_path)
-                        .map_err(|error| storage_error("open vector database", error))?;
-                    let transaction = database
-                        .begin_write()
-                        .map_err(|error| storage_error("initialize vector database", error))?;
-                    {
-                        transaction
-                            .open_table(METADATA)
-                            .map_err(|error| storage_error("initialize metadata table", error))?;
-                        transaction
-                            .open_table(VECTORS)
-                            .map_err(|error| storage_error("initialize vector table", error))?;
-                        transaction
-                            .open_table(SCOPES)
-                            .map_err(|error| storage_error("initialize scope table", error))?;
-                    }
+        let mut slot = self.database.write().await;
+        if let Some(existing) = slot.as_ref() {
+            return Ok((existing.clone(), lease));
+        }
+
+        // The open mutex and lifecycle lease both move into the blocking worker.
+        // Dropping this async future cannot expose the file to another opener while
+        // the non-cancellable spawn_blocking task is still creating the database.
+        let open_guard = self.database_open.clone().lock_owned().await;
+        let database_path = self.database_path.clone();
+        let (opened, lease, open_guard) = tokio::task::spawn_blocking(move || {
+            let opened = (|| {
+                if let Some(parent) = database_path.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|error| storage_error("create vector storage directory", error))?;
+                }
+
+                let database = Database::create(&database_path)
+                    .map_err(|error| storage_error("open vector database", error))?;
+                let transaction = database
+                    .begin_write()
+                    .map_err(|error| storage_error("initialize vector database", error))?;
+                {
                     transaction
-                        .commit()
-                        .map_err(|error| storage_error("commit vector database schema", error))?;
-                    Ok(Arc::new(database))
-                })
-                .await
-                .map_err(|error| {
-                    DomainError::InternalError(format!(
-                        "Vector database initialization task failed: {error}"
-                    ))
-                })?
-            })
-            .await
-            .cloned()
+                        .open_table(METADATA)
+                        .map_err(|error| storage_error("initialize metadata table", error))?;
+                    transaction
+                        .open_table(VECTORS)
+                        .map_err(|error| storage_error("initialize vector table", error))?;
+                    transaction
+                        .open_table(SCOPES)
+                        .map_err(|error| storage_error("initialize scope table", error))?;
+                }
+                transaction
+                    .commit()
+                    .map_err(|error| storage_error("commit vector database schema", error))?;
+                Ok::<_, DomainError>(Arc::new(database))
+            })();
+            (opened, lease, open_guard)
+        })
+        .await
+        .map_err(|error| {
+            DomainError::InternalError(format!(
+                "Vector database initialization task failed: {error}"
+            ))
+        })?;
+
+        let opened = opened?;
+        *slot = Some(opened.clone());
+        drop(open_guard);
+        Ok((opened, lease))
     }
 
     async fn run_blocking<T, F>(&self, operation: F) -> Result<T, DomainError>
@@ -77,12 +104,16 @@ impl RedbVectorRepository {
         T: Send + 'static,
         F: FnOnce(Arc<Database>) -> Result<T, DomainError> + Send + 'static,
     {
-        let database = self.database().await?;
-        tokio::task::spawn_blocking(move || operation(database))
-            .await
-            .map_err(|error| {
-                DomainError::InternalError(format!("Vector storage task failed: {error}"))
-            })?
+        let lease = self.lifecycle.clone().read_owned().await;
+        let (database, lease) = self.database(lease).await?;
+        tokio::task::spawn_blocking(move || {
+            let _lease = lease;
+            operation(database)
+        })
+        .await
+        .map_err(|error| {
+            DomainError::InternalError(format!("Vector storage task failed: {error}"))
+        })?
     }
 }
 
@@ -377,6 +408,12 @@ impl VectorRepository for RedbVectorRepository {
         })
         .await
     }
+
+    async fn release_resources(&self) {
+        let _lease = self.lifecycle.write().await;
+        let mut slot = self.database.write().await;
+        *slot = None;
+    }
 }
 
 fn validate_records(records: &[VectorRecord]) -> Result<u32, DomainError> {
@@ -493,6 +530,9 @@ fn storage_error(action: &str, error: impl std::fmt::Display) -> DomainError {
 
 #[cfg(test)]
 mod tests {
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+
     use super::*;
     use tt_ports::repositories::vector_repository::VectorMetadata;
 
@@ -563,6 +603,41 @@ mod tests {
         drop(repository);
         let reopened = RedbVectorRepository::new(temp.path().join("index.redb"));
         assert_eq!(reopened.list_hashes(&other_scope).await.unwrap(), vec![3]);
+    }
+
+    #[tokio::test]
+    async fn cancelling_blocking_work_keeps_the_lifecycle_read_lease_until_worker_exit() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let repository = Arc::new(RedbVectorRepository::new(temp.path().join("index.redb")));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
+        let worker = tokio::spawn({
+            let repository = repository.clone();
+            async move {
+                repository
+                    .run_blocking(move |_database| {
+                        entered_tx.send(()).unwrap();
+                        finish_rx.blocking_recv().expect("release blocking operation");
+                        Ok(())
+                    })
+                    .await
+            }
+        });
+
+        entered_rx.await.unwrap();
+        worker.abort();
+        assert!(worker.await.unwrap_err().is_cancelled());
+
+        let mut release = Box::pin(repository.release_resources());
+        assert!(
+            poll_fn(|context| Poll::Ready(release.as_mut().poll(context)))
+                .await
+                .is_pending(),
+            "release must wait for the cancelled caller's blocking worker"
+        );
+
+        finish_tx.send(()).unwrap();
+        release.await;
     }
 
     #[tokio::test]

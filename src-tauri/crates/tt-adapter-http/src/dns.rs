@@ -3,6 +3,7 @@ use std::net::SocketAddr;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 
 /// System resolution with IPv4 addresses first; IPv6 addresses stay as the fallback.
+#[cfg_attr(target_os = "ios", allow(dead_code))]
 pub(crate) struct Ipv4First;
 
 impl Resolve for Ipv4First {

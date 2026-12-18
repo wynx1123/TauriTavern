@@ -59,6 +59,10 @@ const DOWNLOAD_RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
 /// so a message counts its framing and one token more.
 const SILLYTAVERN_REPLY_TOKENS: usize = 3;
 /// The bytes of segment text whose estimates each tokenizer keeps.
+/// iOS uses a smaller per-tokenizer budget to stay under background Jetsam limits.
+#[cfg(target_os = "ios")]
+const SEGMENT_CACHE_BYTES: usize = 2 * 1024 * 1024;
+#[cfg(not(target_os = "ios"))]
 const SEGMENT_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
@@ -541,6 +545,10 @@ impl MiktikTokenizerRepository {
 
 #[async_trait::async_trait]
 impl TokenizerRepository for MiktikTokenizerRepository {
+    fn evict_cached(&self) {
+        self.write_states().clear();
+    }
+
     async fn ensure_model_ready(&self, name: &str) -> Result<(), DomainError> {
         let model = Self::resolve(name);
         if self.is_settled(model) {

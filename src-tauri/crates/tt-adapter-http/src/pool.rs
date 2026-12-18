@@ -16,6 +16,9 @@ use crate::restricted_endpoint::{
     UserEndpointRoute, restricted_redirect_policy, user_endpoint_route,
 };
 
+#[cfg(target_os = "ios")]
+pub const GENERATION_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+#[cfg(not(target_os = "ios"))]
 pub const GENERATION_CONNECT_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 pub const GENERATION_NON_STREAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 pub const PINNED_FILE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -156,6 +159,14 @@ impl HttpClientPool {
     /// Keeps the application repairable while preventing policy-invalid proxy bypass.
     pub fn block_requests_for_invalid_proxy(&self) {
         self.replace_request_proxy(RequestProxyState::Invalid);
+    }
+
+    /// Drops cached clients so subsequent requests open fresh sockets after OS suspension
+    /// or network-path changes. In-flight requests holding cloned clients are unaffected.
+    pub fn reset_connections(&self) {
+        let mut state = self.state.write().unwrap();
+        state.clients.clear();
+        state.revision += 1;
     }
 
     fn replace_request_proxy(&self, proxy: RequestProxyState) {

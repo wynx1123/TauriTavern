@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use reqwest::{Client, Url};
@@ -11,6 +11,9 @@ use tt_adapter_http::{HttpClientPool, HttpClientProfile};
 use tt_contracts::observability::RequestTransportDto;
 use tt_domain::errors::DomainError;
 use tt_domain::models::endpoint_url::append_endpoint_path;
+use tt_domain::models::upstream_failure::{
+    UPSTREAM_NETWORK_CONNECT_FAILED, UPSTREAM_NETWORK_DNS_FAILED, UPSTREAM_NETWORK_PROXY_FAILED,
+};
 use tt_ports::generation_stream::{GenerationCancelReceiver, GenerationStreamSender};
 use tt_ports::repositories::chat_completion_repository::{
     ChatCompletionApiConfig, ChatCompletionRepository, ChatCompletionRepositoryGenerateResponse,
@@ -47,6 +50,22 @@ struct PromptCachePerformanceUsage {
     cache_creation_input_tokens: u64,
     cache_read_input_tokens: u64,
     input_tokens: u64,
+}
+
+fn is_retryable_generation_connect_error(error: &DomainError) -> bool {
+    // These request-send classifications are emitted only for connection setup
+    // failures, before an HTTP request body can reach the provider. Timeouts and
+    // body failures remain ambiguous and are deliberately not retried.
+    matches!(
+        error,
+        DomainError::UpstreamFailure(failure)
+            if matches!(
+                failure.code.as_str(),
+                UPSTREAM_NETWORK_CONNECT_FAILED
+                    | UPSTREAM_NETWORK_DNS_FAILED
+                    | UPSTREAM_NETWORK_PROXY_FAILED
+            )
+    )
 }
 
 struct GenerationRequest<'a> {
@@ -121,18 +140,47 @@ impl HttpChatCompletionRepository {
         stream: bool,
         provider_name: &str,
     ) -> Result<reqwest::Response, DomainError> {
+        const RETRY_DELAYS: [Duration; 2] = [
+            Duration::from_millis(600),
+            Duration::from_millis(1_500),
+        ];
+
         let profile = if stream {
             HttpClientProfile::GenerationStream
         } else {
             HttpClientProfile::Generation
         };
-        let client = self.client_for_profile(config, profile)?;
-        provider_response::send_checked(
-            request.head.with_client(&client).json(&request.body),
-            provider_name,
-            "Generation request failed",
-        )
-        .await
+
+        let mut attempt = 0_usize;
+        loop {
+            let client = self.client_for_profile(config, profile)?;
+            let builder = request.head.clone().with_client(&client).json(&request.body);
+            match provider_response::send_checked(
+                builder,
+                provider_name,
+                "Generation request failed",
+            )
+            .await
+            {
+                Ok(response) => return Ok(response),
+                Err(error)
+                    if attempt < RETRY_DELAYS.len()
+                        && is_retryable_generation_connect_error(&error) =>
+                {
+                    let delay = RETRY_DELAYS[attempt];
+                    attempt += 1;
+                    tracing::warn!(
+                        provider = provider_name,
+                        attempt,
+                        delay_ms = delay.as_millis() as u64,
+                        "Transient transport failure before response headers; resetting HTTP pool and retrying: {error}"
+                    );
+                    self.http_clients.reset_connections();
+                    tokio::time::sleep(delay).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     fn apply_bearer_auth(request: &mut ProviderRequest, api_key: &str) -> Result<(), DomainError> {
@@ -720,8 +768,17 @@ mod tests {
         AnthropicBetaHeaderMode, ChatCompletionApiConfig, ChatCompletionSource,
     };
 
-    use super::{HttpChatCompletionRepository, provider_transport_source};
+    use super::{
+        HttpChatCompletionRepository, is_retryable_generation_connect_error,
+        provider_transport_source,
+    };
     use crate::provider_request::ProviderRequest;
+    use tt_domain::errors::DomainError;
+    use tt_domain::models::upstream_failure::{
+        UPSTREAM_NETWORK_BODY_INTERRUPTED, UPSTREAM_NETWORK_CONNECT_FAILED,
+        UPSTREAM_NETWORK_DNS_FAILED, UPSTREAM_NETWORK_PROXY_FAILED,
+        UPSTREAM_NETWORK_TIMEOUT, UPSTREAM_NETWORK_TLS_FAILED, UpstreamFailure,
+    };
 
     fn config(
         authorization_header: Option<&str>,
@@ -746,6 +803,35 @@ mod tests {
 
     fn request() -> ProviderRequest {
         ProviderRequest::get(Url::parse("https://example.com").unwrap())
+    }
+
+    fn network_failure(code: &'static str) -> DomainError {
+        DomainError::UpstreamFailure(UpstreamFailure::network(code, None, "test"))
+    }
+
+    #[test]
+    fn generation_retries_only_connect_or_dns_failures_before_upstream_request() {
+        assert!(is_retryable_generation_connect_error(&network_failure(
+            UPSTREAM_NETWORK_CONNECT_FAILED,
+        )));
+        assert!(is_retryable_generation_connect_error(&network_failure(
+            UPSTREAM_NETWORK_DNS_FAILED,
+        )));
+
+        assert!(is_retryable_generation_connect_error(&network_failure(
+            UPSTREAM_NETWORK_PROXY_FAILED,
+        )));
+
+        for ambiguous_or_post_connect in [
+            UPSTREAM_NETWORK_TIMEOUT,
+            UPSTREAM_NETWORK_TLS_FAILED,
+            UPSTREAM_NETWORK_BODY_INTERRUPTED,
+        ] {
+            assert!(
+                !is_retryable_generation_connect_error(&network_failure(ambiguous_or_post_connect)),
+                "unexpected retry for {ambiguous_or_post_connect}"
+            );
+        }
     }
 
     #[test]

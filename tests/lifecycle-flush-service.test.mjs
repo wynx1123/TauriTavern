@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+    createIosLifecycleListenerInstaller,
     createLifecycleFlushService,
     TAURI_GRACEFUL_EXIT_EVENT,
 } from '../src/tauri/main/services/lifecycle/lifecycle-flush-service.js';
@@ -171,4 +172,64 @@ test('concurrent flush calls reuse the in-flight promise and run handlers once',
     assert.notStrictEqual(firstFlush, nextFlush);
     await nextFlush;
     assert.deepEqual(calls, ['first', 'third']);
+});
+
+test('native exit listener resolving after reinstall is not retained', async () => {
+    const windowObject = new FakeEventTarget();
+    const documentObject = new FakeEventTarget();
+    const pending = [];
+    let staleUnlistenCalls = 0;
+    let currentUnlistenCalls = 0;
+    const service = createLifecycleFlushService({
+        windowObject,
+        documentObject,
+        listen: (event, handler) => new Promise(resolve => pending.push({ event, handler, resolve })),
+        logger: { error() {} },
+    });
+
+    service.install();
+    service.uninstall();
+    service.install();
+    assert.equal(pending.length, 2);
+
+    pending[0].resolve(() => { staleUnlistenCalls += 1; });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(staleUnlistenCalls, 1);
+
+    pending[1].resolve(() => { currentUnlistenCalls += 1; });
+    await new Promise(resolve => setImmediate(resolve));
+    service.uninstall();
+    assert.equal(currentUnlistenCalls, 1);
+});
+
+test('iOS event listeners installed across uninstall are discarded before reinstall', async () => {
+    const pending = [];
+    const calls = [];
+    let staleUnlistenCalls = 0;
+    let currentUnlistenCalls = 0;
+    const installer = createIosLifecycleListenerInstaller({
+        listen: (event, handler) => new Promise(resolve => pending.push({ event, handler, resolve })),
+        handlers: [['ios-event', () => calls.push('called')]],
+    });
+
+    installer.install();
+    installer.uninstall();
+    installer.install();
+    assert.equal(pending.length, 2);
+
+    pending[0].handler();
+    assert.deepEqual(calls, []);
+    pending[0].resolve(() => { staleUnlistenCalls += 1; });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(staleUnlistenCalls, 1);
+    assert.equal(pending.length, 2);
+
+    pending[1].resolve(() => { currentUnlistenCalls += 1; });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(installer.isInstalled(), true);
+    pending[1].handler();
+    assert.deepEqual(calls, ['called']);
+
+    installer.uninstall();
+    assert.equal(currentUnlistenCalls, 1);
 });

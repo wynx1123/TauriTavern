@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Map, Value};
-use tokio::sync::watch;
+use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, watch};
 use tt_domain::errors::DomainError;
 use tt_ports::generation_background::{
     GenerationBackgroundOutcome, GenerationBackgroundRuntime, GenerationNotice,
@@ -24,9 +24,14 @@ use self::stream_session::{StreamAppendOutcome, StreamSessionRegistry};
 
 pub type InterruptCleanup = Pin<Box<dyn Future<Output = ()> + Send>>;
 
+pub struct GenerationLifecycleTrimGuard {
+    _guard: OwnedRwLockWriteGuard<()>,
+}
+
 pub struct GenerationRuntime {
     background: Option<Arc<dyn GenerationBackgroundRuntime>>,
     notifications_enabled: AtomicBool,
+    generation_admission: Arc<RwLock<()>>,
     streams: StreamSessionRegistry,
     requests: CancellationRegistry,
 }
@@ -39,6 +44,7 @@ impl GenerationRuntime {
         Self {
             background,
             notifications_enabled: AtomicBool::new(notifications_enabled),
+            generation_admission: Arc::new(RwLock::new(())),
             streams: StreamSessionRegistry::default(),
             requests: CancellationRegistry::default(),
         }
@@ -56,6 +62,20 @@ impl GenerationRuntime {
         self.background
             .as_ref()
             .is_some_and(|background| background.shows_progress_ui())
+    }
+
+    pub async fn has_running_streams(&self) -> bool {
+        self.streams.has_running().await
+    }
+
+    /// Acquires an exclusive, non-blocking lease for cleanup that must not race
+    /// a newly admitted streaming or non-streaming generation.
+    pub fn try_begin_lifecycle_trim(&self) -> Option<GenerationLifecycleTrimGuard> {
+        self.generation_admission
+            .clone()
+            .try_write_owned()
+            .ok()
+            .map(|_guard| GenerationLifecycleTrimGuard { _guard })
     }
 
     fn notice(&self, quiet: bool) -> GenerationNotice {
@@ -87,6 +107,10 @@ impl GenerationRuntime {
         if request.is_cancelled() {
             return Err(DomainError::generation_cancelled_by_user().into());
         }
+        let _admission = self.generation_admission.clone().read_owned().await;
+        if request.is_cancelled() {
+            return Err(DomainError::generation_cancelled_by_user().into());
+        }
 
         let background = GenerationBackgroundLease::start(
             self.background.as_ref(),
@@ -115,6 +139,7 @@ impl GenerationRuntime {
         F: FnOnce(GenerationStreamSender, GenerationCancelReceiver) -> Fut + Send + 'static,
         Fut: Future<Output = Result<(), ApplicationError>> + Send + 'static,
     {
+        let admission = self.generation_admission.clone().read_owned().await;
         let cancel = self.streams.register(&stream_id).await?;
         let background = GenerationBackgroundLease::start(
             self.background.as_ref(),
@@ -124,7 +149,15 @@ impl GenerationRuntime {
         let runtime = self.clone();
         tokio::spawn(async move {
             runtime
-                .run_stream(stream_id, quiet, generate, cancel, background, on_interrupt)
+                .run_stream(
+                    stream_id,
+                    quiet,
+                    generate,
+                    cancel,
+                    background,
+                    on_interrupt,
+                    admission,
+                )
                 .await;
         });
         Ok(())
@@ -150,6 +183,7 @@ impl GenerationRuntime {
         mut lifecycle_cancel: watch::Receiver<bool>,
         mut background: GenerationBackgroundLease,
         on_interrupt: Option<InterruptCleanup>,
+        _admission: OwnedRwLockReadGuard<()>,
     ) where
         F: FnOnce(GenerationStreamSender, GenerationCancelReceiver) -> Fut,
         Fut: Future<Output = Result<(), ApplicationError>> + Send + 'static,
@@ -270,6 +304,7 @@ fn background_outcome<T>(result: &Result<T, ApplicationError>) -> GenerationBack
 
 #[cfg(test)]
 mod tests {
+    use std::future::{Future, poll_fn};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use super::*;
@@ -348,6 +383,30 @@ mod tests {
             .await
             .unwrap();
         assert!(runtime.register_request("req").is_ok());
+    }
+
+    #[tokio::test]
+    async fn lifecycle_trim_excludes_new_non_stream_generation_admission() {
+        let runtime = GenerationRuntime::new(None, true);
+        let trim = runtime
+            .try_begin_lifecycle_trim()
+            .expect("idle runtime should permit a lifecycle trim");
+        let request = runtime.register_request("during-trim").unwrap();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let mut generation = Box::pin(runtime.run_request(request, false, None, async move {
+            let _ = entered_tx.send(());
+            Ok::<_, ApplicationError>(())
+        }));
+
+        let first_poll = poll_fn(|context| {
+            std::task::Poll::Ready(generation.as_mut().poll(context))
+        })
+        .await;
+        assert!(first_poll.is_pending(), "generation must wait for trim lease");
+
+        drop(trim);
+        generation.await.unwrap();
+        entered_rx.await.unwrap();
     }
 
     #[tokio::test]

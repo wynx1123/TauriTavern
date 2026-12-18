@@ -211,45 +211,7 @@ mod ios {
 
             self.app_handle
                 .run_on_main_thread(move || {
-                    let marker = MainThreadMarker::new().expect("running on the iOS main thread");
-                    let application = UIApplication::sharedApplication(marker);
-                    let expiration_task_id = task_id.clone();
-                    let expiration_active = active.clone();
-                    let expiration_handler: RcBlock<dyn Fn()> = RcBlock::new(move || {
-                        let identifier = expiration_active
-                            .lock()
-                            .expect("iOS background task mutex poisoned")
-                            .remove(&expiration_task_id);
-                        if let Some(identifier) = identifier {
-                            let marker = MainThreadMarker::new()
-                                .expect("iOS expiration handler runs on the main thread");
-                            UIApplication::sharedApplication(marker).endBackgroundTask(identifier);
-                            tracing::warn!(
-                                task_id = expiration_task_id,
-                                "iOS background protection expired; generation will continue if the app remains runnable"
-                            );
-                        }
-                    });
-                    let name = NSString::from_str("AI generation");
-                    let identifier = application.beginBackgroundTaskWithName_expirationHandler(
-                        Some(&name),
-                        Some(&expiration_handler),
-                    );
-
-                    if identifier == unsafe { UIBackgroundTaskInvalid } {
-                        tracing::warn!(
-                            task_id,
-                            "iOS refused the AI generation background task; generation will continue without background protection"
-                        );
-                        return;
-                    }
-                    if let Some(previous) = active
-                        .lock()
-                        .expect("iOS background task mutex poisoned")
-                        .insert(task_id, identifier)
-                    {
-                        application.endBackgroundTask(previous);
-                    }
+                    begin_legacy_background_task_on_main_thread(&task_id, &active);
                 })
                 .map_err(|error| {
                     DomainError::InternalError(format!(
@@ -262,6 +224,7 @@ mod ios {
             let task_id = task_id.to_string();
             let identifier = format!("{CONTINUED_TASK_PREFIX}.{}", uuid::Uuid::new_v4());
             let active = self.continued_tasks.clone();
+            let legacy_fallback = self.legacy_tasks.clone();
 
             self.app_handle
                 .run_on_main_thread(move || {
@@ -328,8 +291,9 @@ mod ios {
                     if !registered {
                         tracing::warn!(
                             task_id,
-                            "iOS rejected the AI generation continued task identifier; generation will continue without background protection"
+                            "iOS rejected the AI generation continued task identifier; falling back to UIBackgroundTask"
                         );
+                        begin_legacy_background_task_on_main_thread(&task_id, &legacy_fallback);
                         return;
                     }
 
@@ -366,8 +330,9 @@ mod ios {
                             .remove(&task_id);
                         tracing::warn!(
                             task_id,
-                            "iOS refused the AI generation continued task; generation will continue without background protection: {error:?}"
+                            "iOS refused the AI generation continued task; falling back to UIBackgroundTask: {error:?}"
                         );
+                        begin_legacy_background_task_on_main_thread(&task_id, &legacy_fallback);
                     }
                 })
                 .map_err(|error| {
@@ -467,6 +432,63 @@ mod ios {
                         "Failed to end iOS generation background task: {error}"
                     ))
                 })
+        }
+    }
+
+    fn begin_legacy_background_task_on_main_thread(
+        task_id: &str,
+        active: &Arc<Mutex<HashMap<String, UIBackgroundTaskIdentifier>>>,
+    ) {
+        // Idempotent start: never replace or end an existing active task for the same task_id.
+        if active
+            .lock()
+            .expect("iOS background task mutex poisoned")
+            .contains_key(task_id)
+        {
+            return;
+        }
+
+        let marker = MainThreadMarker::new().expect("running on the iOS main thread");
+        let application = UIApplication::sharedApplication(marker);
+        let expiration_task_id = task_id.to_string();
+        let expiration_active = active.clone();
+        let expiration_handler: RcBlock<dyn Fn()> = RcBlock::new(move || {
+            let identifier = expiration_active
+                .lock()
+                .expect("iOS background task mutex poisoned")
+                .remove(&expiration_task_id);
+            if let Some(identifier) = identifier {
+                let marker = MainThreadMarker::new()
+                    .expect("iOS expiration handler runs on the main thread");
+                UIApplication::sharedApplication(marker).endBackgroundTask(identifier);
+                tracing::warn!(
+                    task_id = expiration_task_id,
+                    "iOS background protection expired; generation will continue if the app remains runnable"
+                );
+            }
+        });
+        let name = NSString::from_str("AI generation");
+        let identifier = application
+            .beginBackgroundTaskWithName_expirationHandler(Some(&name), Some(&expiration_handler));
+
+        if identifier == unsafe { UIBackgroundTaskInvalid } {
+            tracing::warn!(
+                task_id,
+                "iOS refused the AI generation background task; generation will continue without background protection"
+            );
+            return;
+        }
+
+        let mut tasks = active.lock().expect("iOS background task mutex poisoned");
+        let duplicate = tasks.contains_key(task_id);
+        if !duplicate {
+            tasks.insert(task_id.to_string(), identifier);
+        }
+        drop(tasks);
+
+        if duplicate {
+            // End the newly allocated task instead of disturbing the already-active entry.
+            application.endBackgroundTask(identifier);
         }
     }
 

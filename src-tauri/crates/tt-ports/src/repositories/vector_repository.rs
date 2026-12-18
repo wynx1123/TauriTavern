@@ -98,6 +98,10 @@ pub trait VectorRepository: Send + Sync {
     async fn purge_collection(&self, collection_id: &str) -> Result<(), DomainError>;
 
     async fn purge_all(&self) -> Result<(), DomainError>;
+
+    /// Releases open database handles, page caches, and file locks when backgrounded.
+    /// The repository reopens lazily on the next operation.
+    async fn release_resources(&self) {}
 }
 
 pub struct RemoteEmbeddingRequest {
