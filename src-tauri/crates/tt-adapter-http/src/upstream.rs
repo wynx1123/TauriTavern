@@ -158,6 +158,13 @@ fn contains_strong_tls_cert_signal(text: &str) -> bool {
         || text.contains("expired certificate")
         || text.contains("self-signed certificate")
         || text.contains("self signed certificate")
+        || text.contains("not valid for name")
+        || text.contains("not valid for any")
+        || text.contains("certificate revoked")
+        || text.contains("revoked certificate")
+        || text.contains("invalid certificate")
+        || text.contains("certificate signature")
+        || text.contains("unsupported critical extension")
 }
 
 fn contains_tls_signal(text: &str) -> bool {
@@ -235,6 +242,12 @@ mod tests {
         ));
         assert!(super::contains_tls_signal(
             "certificate verify failed: connection reset by peer"
+        ));
+        assert!(super::contains_tls_signal(
+            "not valid for name api.example.com: connection reset by peer"
+        ));
+        assert!(super::contains_tls_signal(
+            "certificate signature verification failed: unexpected eof"
         ));
         assert!(!super::contains_tls_signal("concert host unreachable"));
     }

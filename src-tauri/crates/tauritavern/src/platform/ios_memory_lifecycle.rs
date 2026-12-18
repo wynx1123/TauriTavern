@@ -17,7 +17,6 @@ use objc2_foundation::NSString;
 use objc2_ui_kit::{UIApplication, UIBackgroundTaskIdentifier, UIBackgroundTaskInvalid};
 use tauri::{AppHandle, Emitter, Manager};
 use tt_adapter_http::HttpClientPool;
-use tt_contracts::database::DatabaseRequest;
 
 use crate::app::AppState;
 
@@ -79,7 +78,8 @@ unsafe fn install_on_main_thread(app_handle: AppHandle) {
     ];
 
     for (name, handler) in specs {
-        let Some(token) = (unsafe { register_observer(&center, name, app_handle.clone(), handler) })
+        let Some(token) =
+            (unsafe { register_observer(&center, name, app_handle.clone(), handler) })
         else {
             tracing::warn!(
                 notification = name,
@@ -102,7 +102,8 @@ unsafe fn install_on_main_thread(app_handle: AppHandle) {
 }
 
 unsafe fn remove_all_observers_on_main_thread() {
-    let tokens = NOTIFICATION_OBSERVERS.with(|observers| std::mem::take(&mut *observers.borrow_mut()));
+    let tokens =
+        NOTIFICATION_OBSERVERS.with(|observers| std::mem::take(&mut *observers.borrow_mut()));
     if !tokens.is_empty() {
         let center: Retained<AnyObject> =
             unsafe { msg_send![class!(NSNotificationCenter), defaultCenter] };
@@ -179,7 +180,7 @@ fn handle_did_enter_background(app_handle: AppHandle) {
         let identifier = application
             .beginBackgroundTaskWithName_expirationHandler(Some(&name), Some(&expiration_handler));
         if identifier != unsafe { UIBackgroundTaskInvalid } {
-            store_background_task_identifier(&bg_task_slot, identifier, application);
+            store_background_task_identifier(&bg_task_slot, identifier, &application);
         }
     }
 
@@ -229,7 +230,10 @@ async fn trim_backend_resources(app_handle: &AppHandle, reason: &'static str) {
     state.services.tokenization_service.evict_cached();
 
     let Some(_trim) = state.services.generation_runtime.try_begin_lifecycle_trim() else {
-        tracing::info!(reason, "Skipped database/cache trim while generation is active");
+        tracing::info!(
+            reason,
+            "Skipped database/cache trim while generation is active"
+        );
         return;
     };
 
@@ -238,13 +242,11 @@ async fn trim_backend_resources(app_handle: &AppHandle, reason: &'static str) {
     }
 
     state.services.vector_service.release_resources().await;
-    if let Err(error) = state
-        .services
-        .database_service
-        .execute(DatabaseRequest::CloseAll)
-        .await
-    {
-        tracing::warn!(reason, "Failed to close TriviumDB instances during iOS memory trim: {error}");
+    if let Err(error) = state.services.database_service.release_resources().await {
+        tracing::warn!(
+            reason,
+            "Failed to release TriviumDB resources during iOS memory trim: {error}"
+        );
     }
 
     tracing::info!(reason, "Completed full iOS backend memory trim");
@@ -254,7 +256,9 @@ async fn trim_backend_resources(app_handle: &AppHandle, reason: &'static str) {
 /// so the identifier is never taken and dropped without calling `endBackgroundTask`.
 fn end_background_task_if_main_thread(slot: &Arc<Mutex<BackgroundTaskState>>) {
     let Some(marker) = MainThreadMarker::new() else {
-        tracing::warn!("Attempted to end iOS background task off the main thread; retaining identifier");
+        tracing::warn!(
+            "Attempted to end iOS background task off the main thread; retaining identifier"
+        );
         return;
     };
     let identifier = {

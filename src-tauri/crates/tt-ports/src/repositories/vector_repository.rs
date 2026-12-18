@@ -203,6 +203,9 @@ pub trait RemoteEmbeddingRepository: Send + Sync {
 #[async_trait]
 pub trait LocalEmbeddingRepository: Send + Sync {
     async fn embed(&self, request: LocalEmbeddingRequest) -> Result<Vec<Vec<f32>>, DomainError>;
+
+    /// Releases cached model weights when backgrounded; reloads lazily on next use.
+    async fn release_resources(&self) {}
 }
 
 pub trait LocalModelDownloadEventPublisher: Send + Sync {

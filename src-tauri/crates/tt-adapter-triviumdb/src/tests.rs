@@ -394,3 +394,54 @@ async fn transfer_maintenance_preserves_namespace_time_across_retries_and_writes
     backend.execute(DatabaseRequest::CloseAll).await.unwrap();
     assert_eq!(namespace_time(), written);
 }
+
+#[tokio::test]
+async fn release_resources_reopens_suspended_namespace_lazily_while_explicit_close_stays_closed() {
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let backend = TriviumDatabaseBackend::new(temp.path().into());
+    open(&backend, json!({"dim": 2, "autoBuildQuiver": false}))
+        .await
+        .unwrap();
+    let id = operation(
+        &backend,
+        json!({"type": "insert", "vector": [1, 0], "payload": {"name": "saved"}}),
+    )
+    .await
+    .unwrap();
+
+    // First and repeated release_resources calls flush & close the store while keeping it reopenable.
+    backend.release_resources().await.unwrap();
+    backend.release_resources().await.unwrap();
+    {
+        let slot = backend.slot("memory").unwrap();
+        let entry = slot.lock().await;
+        assert!(entry.store.is_none());
+        assert!(entry.suspended_options.is_some());
+    }
+    assert_eq!(
+        request(&backend, json!({"type": "listNamespaces"}))
+            .await
+            .unwrap(),
+        json!(["memory"])
+    );
+
+    // Executing directly without re-calling open() transparently reopens with the saved config.
+    assert_eq!(
+        operation(&backend, json!({"type": "stats"})).await.unwrap()["nodeCount"],
+        1
+    );
+    assert_eq!(
+        operation(&backend, json!({"type": "get", "id": id}))
+            .await
+            .unwrap()["payload"]["name"],
+        "saved"
+    );
+
+    // Explicit close still clears the namespace so subsequent operations fail with NotFound.
+    close(&backend).await.unwrap();
+    backend.release_resources().await.unwrap();
+    assert!(matches!(
+        operation(&backend, json!({"type": "stats"})).await,
+        Err(DomainError::NotFound(_))
+    ));
+}

@@ -140,10 +140,8 @@ impl HttpChatCompletionRepository {
         stream: bool,
         provider_name: &str,
     ) -> Result<reqwest::Response, DomainError> {
-        const RETRY_DELAYS: [Duration; 2] = [
-            Duration::from_millis(600),
-            Duration::from_millis(1_500),
-        ];
+        const RETRY_DELAYS: [Duration; 2] =
+            [Duration::from_millis(600), Duration::from_millis(1_500)];
 
         let profile = if stream {
             HttpClientProfile::GenerationStream
@@ -154,7 +152,11 @@ impl HttpChatCompletionRepository {
         let mut attempt = 0_usize;
         loop {
             let client = self.client_for_profile(config, profile)?;
-            let builder = request.head.clone().with_client(&client).json(&request.body);
+            let builder = request
+                .head
+                .clone()
+                .with_client(&client)
+                .json(&request.body);
             match provider_response::send_checked(
                 builder,
                 provider_name,
@@ -776,8 +778,8 @@ mod tests {
     use tt_domain::errors::DomainError;
     use tt_domain::models::upstream_failure::{
         UPSTREAM_NETWORK_BODY_INTERRUPTED, UPSTREAM_NETWORK_CONNECT_FAILED,
-        UPSTREAM_NETWORK_DNS_FAILED, UPSTREAM_NETWORK_PROXY_FAILED,
-        UPSTREAM_NETWORK_TIMEOUT, UPSTREAM_NETWORK_TLS_FAILED, UpstreamFailure,
+        UPSTREAM_NETWORK_DNS_FAILED, UPSTREAM_NETWORK_PROXY_FAILED, UPSTREAM_NETWORK_TIMEOUT,
+        UPSTREAM_NETWORK_TLS_FAILED, UpstreamFailure,
     };
 
     fn config(

@@ -2,6 +2,7 @@
 
 import { getCurrentWindow, listen } from '../../../../tauri-bridge.js';
 import { clearAllParkedManagedIframes } from '../../adapters/embedded-runtime/managed-iframe-parking-lot.js';
+import { hostPlatform } from '../../../../scripts/util/host-identity.js';
 
 /**
  * @typedef {(reason: string) => unknown | Promise<unknown>} LifecycleFlushHandler
@@ -14,17 +15,32 @@ export const TAURI_IOS_FOREGROUND_RESUME_EVENT = 'tauritavern-ios-foreground-res
 const BACKGROUND_SUSPENDED_CLASS = 'tt-bg-suspended';
 
 /**
+ * @returns {boolean}
+ */
+function defaultIsIosHost() {
+    try {
+        return hostPlatform() === 'ios';
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * @typedef {{ classList?: { add: (name: string) => void; remove: (name: string) => void } }} LifecycleDocumentElement
  * @param {{
  *   windowObject: Pick<Window, 'addEventListener' | 'removeEventListener'>;
- *   documentObject: Pick<Document, 'addEventListener' | 'removeEventListener' | 'visibilityState'>;
+ *   documentObject: Pick<Document, 'addEventListener' | 'removeEventListener' | 'visibilityState'> & { documentElement?: LifecycleDocumentElement | null };
  *   listen?: (event: string, handler: () => Promise<void>) => Promise<() => void>;
  *   getCurrentWindow?: () => { destroy: () => Promise<void> };
  *   logger?: Pick<Console, 'error'>;
+ *   isIosHost?: () => boolean;
+ *   clearParkedIframes?: () => number;
  * }} deps
  */
 export function createLifecycleFlushService({
     windowObject, documentObject, listen: listenNative = listen,
     getCurrentWindow: currentWindow = getCurrentWindow, logger = console,
+    isIosHost = defaultIsIosHost, clearParkedIframes = clearAllParkedManagedIframes,
 }) {
     /** @type {Map<string, { handler: LifecycleFlushHandler; priority: number }>} */
     const handlers = new Map();
@@ -101,16 +117,15 @@ export function createLifecycleFlushService({
     });
 
     const applyBackgroundMemoryTrim = () => {
-        clearAllParkedManagedIframes();
-        if (typeof document !== 'undefined' && document.documentElement) {
-            document.documentElement.classList.add(BACKGROUND_SUSPENDED_CLASS);
+        if (!isIosHost()) {
+            return;
         }
+        clearParkedIframes();
+        documentObject.documentElement?.classList?.add(BACKGROUND_SUSPENDED_CLASS);
     };
 
     const restoreForegroundVisuals = () => {
-        if (typeof document !== 'undefined' && document.documentElement) {
-            document.documentElement.classList.remove(BACKGROUND_SUSPENDED_CLASS);
-        }
+        documentObject.documentElement?.classList?.remove(BACKGROUND_SUSPENDED_CLASS);
     };
 
     const onPageHide = () => {
@@ -286,6 +301,9 @@ export function uninstallIosLifecycleListeners() {
 }
 
 function installIosLifecycleListeners() {
+    if (!defaultIsIosHost()) {
+        return;
+    }
     iosLifecycleListeners.install();
 }
 

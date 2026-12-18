@@ -5,7 +5,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use sha2::{Digest, Sha256};
-use tokio::sync::{Mutex, RwLock, OwnedRwLockReadGuard};
+use tokio::sync::{Mutex, OwnedRwLockReadGuard, RwLock};
 
 use tt_domain::errors::DomainError;
 use tt_ports::repositories::vector_repository::{
@@ -617,7 +617,9 @@ mod tests {
                 repository
                     .run_blocking(move |_database| {
                         entered_tx.send(()).unwrap();
-                        finish_rx.blocking_recv().expect("release blocking operation");
+                        finish_rx
+                            .blocking_recv()
+                            .expect("release blocking operation");
                         Ok(())
                     })
                     .await

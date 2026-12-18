@@ -9,8 +9,41 @@ permissions:
   contents: read
 
 jobs:
+  linux-check:
+    name: Rust regression tests, boundaries, and JS lifecycle tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run focused Rust regression tests
+        run: >-
+          cargo test
+          --manifest-path src-tauri/Cargo.toml
+          -p tt-adapter-http
+          -p tt-adapter-provider-http
+          -p tt-adapter-triviumdb
+          -p tt-adapter-vector
+          -p tt-application
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run lifecycle and crate boundary checks
+        run: >-
+          node --test tests/lifecycle-flush-service.test.mjs &&
+          node scripts/check-rust-crate-boundaries.mjs
+
   ios-check:
-    name: iOS Rust check and regression tests
+    name: iOS Rust target check
     runs-on: macos-latest
     timeout-minutes: 60
     env:
@@ -31,22 +64,3 @@ jobs:
           -p tauritavern
           --target aarch64-apple-ios
           --no-default-features
-
-      - name: Run focused Rust regression tests
-        run: >-
-          cargo test
-          --manifest-path src-tauri/Cargo.toml
-          -p tt-adapter-vector
-          -p tt-application
-          -p tt-adapter-provider-http
-
-      - name: Install Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - name: Run lifecycle regression tests
-        run: node --test tests/lifecycle-flush-service.test.mjs
-
-      - name: Check Rust crate boundaries
-        run: node scripts/check-rust-crate-boundaries.mjs

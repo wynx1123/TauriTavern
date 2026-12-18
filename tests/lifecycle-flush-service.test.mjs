@@ -233,3 +233,80 @@ test('iOS event listeners installed across uninstall are discarded before reinst
     installer.uninstall();
     assert.equal(currentUnlistenCalls, 1);
 });
+
+function createFakeDocumentElement() {
+    const classes = new Set();
+    return {
+        classes,
+        classList: {
+            add(name) { classes.add(name); },
+            remove(name) { classes.delete(name); },
+        },
+    };
+}
+
+test('background memory trim does not run on non-iOS hosts during pagehide or visibilitychange', async () => {
+    const windowObject = new FakeEventTarget();
+    const documentObject = new FakeEventTarget();
+    documentObject.visibilityState = 'visible';
+    documentObject.documentElement = createFakeDocumentElement();
+    let clearCalls = 0;
+    const flushes = [];
+    const service = createLifecycleFlushService({
+        windowObject,
+        documentObject,
+        listen: async () => () => {},
+        logger: { error() {} },
+        isIosHost: () => false,
+        clearParkedIframes: () => {
+            clearCalls += 1;
+            return 0;
+        },
+    });
+    service.register('session', reason => flushes.push(reason));
+    service.install();
+
+    windowObject.dispatch('pagehide');
+    documentObject.visibilityState = 'hidden';
+    documentObject.dispatch('visibilitychange');
+    await service.waitForIdle();
+
+    assert.equal(clearCalls, 0);
+    assert.equal(documentObject.documentElement.classes.has('tt-bg-suspended'), false);
+    assert.ok(flushes.length >= 1);
+});
+
+test('background memory trim clears parked iframes and toggles suspended class on iOS hosts', async () => {
+    const windowObject = new FakeEventTarget();
+    const documentObject = new FakeEventTarget();
+    documentObject.visibilityState = 'visible';
+    documentObject.documentElement = createFakeDocumentElement();
+    let clearCalls = 0;
+    const service = createLifecycleFlushService({
+        windowObject,
+        documentObject,
+        listen: async () => () => {},
+        logger: { error() {} },
+        isIosHost: () => true,
+        clearParkedIframes: () => {
+            clearCalls += 1;
+            return 1;
+        },
+    });
+    service.install();
+
+    documentObject.visibilityState = 'hidden';
+    documentObject.dispatch('visibilitychange');
+    await service.waitForIdle();
+    assert.equal(clearCalls, 1);
+    assert.equal(documentObject.documentElement.classes.has('tt-bg-suspended'), true);
+
+    documentObject.visibilityState = 'visible';
+    documentObject.dispatch('visibilitychange');
+    assert.equal(documentObject.documentElement.classes.has('tt-bg-suspended'), false);
+
+    windowObject.dispatch('pagehide');
+    await service.waitForIdle();
+    assert.equal(clearCalls, 2);
+    assert.equal(documentObject.documentElement.classes.has('tt-bg-suspended'), true);
+});

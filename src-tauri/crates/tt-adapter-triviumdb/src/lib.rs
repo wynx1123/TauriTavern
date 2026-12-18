@@ -26,7 +26,15 @@ struct OpenStore {
     options: DatabaseConfig,
 }
 
-type Slot = Arc<AsyncMutex<Option<OpenStore>>>;
+#[derive(Default)]
+struct SlotEntry {
+    store: Option<OpenStore>,
+    /// Saved config for namespaces suspended via `release_resources` so the next
+    /// operation reopens transparently without losing caller handles.
+    suspended_options: Option<DatabaseConfig>,
+}
+
+type Slot = Arc<AsyncMutex<SlotEntry>>;
 
 pub struct TriviumDatabaseBackend {
     root: PathBuf,
@@ -74,16 +82,53 @@ impl TriviumDatabaseBackend {
 
     async fn run(
         slot: Slot,
-        operation: impl FnOnce(&mut Option<OpenStore>) -> Result<DatabaseResponse, DomainError>
-        + Send
-        + 'static,
+        operation: impl FnOnce(&mut SlotEntry) -> Result<DatabaseResponse, DomainError> + Send + 'static,
     ) -> Result<DatabaseResponse, DomainError> {
         // Serialize each namespace; use native concurrent reads if measured
         // contention warrants it. Wait asynchronously, before occupying a blocking thread.
-        let mut store = slot.lock_owned().await;
-        tokio::task::spawn_blocking(move || operation(&mut store))
+        let mut entry = slot.lock_owned().await;
+        tokio::task::spawn_blocking(move || operation(&mut entry))
             .await
             .map_err(|error| DomainError::InternalError(format!("Database task failed: {error}")))?
+    }
+
+    fn open_store(
+        namespace: &str,
+        path: &Path,
+        mut resolved: DatabaseConfig,
+        requested_dim: Option<usize>,
+    ) -> Result<OpenStore, DomainError> {
+        // 0.8.8 flush writes even an unloaded text index. Preserve existing
+        // sidecars regardless of the caller's preload preference.
+        if path.with_extension("tdb.text").exists() {
+            resolved.load_text_index = true;
+        }
+        let config =
+            options::open_config(&resolved).map_err(|error| engine_error(namespace, error))?;
+        let path_str = path
+            .to_str()
+            .ok_or_else(|| DomainError::InvalidData("Database path must be UTF-8".into()))?;
+        let database = Database::open_with_config(path_str, config)
+            .map_err(|error| engine_error(namespace, error))?;
+        if requested_dim.is_some_and(|dim| dim != database.dim()) {
+            return Err(DomainError::Conflict(format!(
+                "Database {namespace} has dimension {}, requested {}",
+                database.dim(),
+                config.dim
+            )));
+        }
+        resolved.dim = database.dim();
+        Ok(OpenStore {
+            database,
+            options: resolved,
+        })
+    }
+
+    fn namespace_path(&self, namespace: &str) -> PathBuf {
+        // Prefix avoids Windows device names such as CON; lowercase avoids case aliases.
+        self.root
+            .join(format!("db-{namespace}"))
+            .join("database.tdb")
     }
 
     async fn open(
@@ -92,18 +137,16 @@ impl TriviumDatabaseBackend {
         requested: DatabaseOpenOptions,
     ) -> Result<DatabaseResponse, DomainError> {
         let slot = self.slot(&namespace)?;
-        // Prefix avoids Windows device names such as CON; lowercase avoids case aliases.
-        let path = self
-            .root
-            .join(format!("db-{namespace}"))
-            .join("database.tdb");
-        Self::run(slot, move |store| {
+        let path = self.namespace_path(&namespace);
+        Self::run(slot, move |entry| {
             let requested_dim = requested.dim;
-            let mut resolved = options::resolve_open_options(
-                requested,
-                store.as_ref().map(|store| &store.options),
-            );
-            if let Some(current) = store {
+            let active_options = entry
+                .store
+                .as_ref()
+                .map(|store| &store.options)
+                .or(entry.suspended_options.as_ref());
+            let mut resolved = options::resolve_open_options(requested, active_options);
+            if let Some(current) = &entry.store {
                 // Preloading only applies when a native instance is first opened.
                 resolved.load_text_index = current.options.load_text_index;
                 if current.options != resolved {
@@ -113,30 +156,19 @@ impl TriviumDatabaseBackend {
                     )));
                 }
             } else {
-                // 0.8.8 flush writes even an unloaded text index. Preserve existing
-                // sidecars regardless of the caller's preload preference.
-                if path.with_extension("tdb.text").exists() {
-                    resolved.load_text_index = true;
+                if let Some(suspended) = &entry.suspended_options {
+                    resolved.load_text_index = suspended.load_text_index;
+                    if *suspended != resolved {
+                        return Err(DomainError::Conflict(format!(
+                            "Database {namespace} is already open with different options; \
+                             close it before changing configuration"
+                        )));
+                    }
                 }
-                let config = options::open_config(&resolved)
-                    .map_err(|error| engine_error(&namespace, error))?;
-                let path = path.to_str().ok_or_else(|| {
-                    DomainError::InvalidData("Database path must be UTF-8".into())
-                })?;
-                let database = Database::open_with_config(path, config)
-                    .map_err(|error| engine_error(&namespace, error))?;
-                if requested_dim.is_some_and(|dim| dim != database.dim()) {
-                    return Err(DomainError::Conflict(format!(
-                        "Database {namespace} has dimension {}, requested {}",
-                        database.dim(),
-                        config.dim
-                    )));
-                }
-                resolved.dim = database.dim();
-                *store = Some(OpenStore {
-                    database,
-                    options: resolved.clone(),
-                });
+                let opened = Self::open_store(&namespace, &path, resolved, requested_dim)?;
+                resolved = opened.options.clone();
+                entry.store = Some(opened);
+                entry.suspended_options = None;
             }
             Ok(DatabaseResponse::Open(OpenDatabase {
                 namespace,
@@ -147,21 +179,36 @@ impl TriviumDatabaseBackend {
         .await
     }
 
-    async fn maintain_all(&self, close: bool) -> Result<DatabaseResponse, DomainError> {
+    async fn maintain_all(
+        &self,
+        close: bool,
+        preserve_reopen: bool,
+    ) -> Result<DatabaseResponse, DomainError> {
         let mut first_error = None;
         for (namespace, slot) in self.slots()? {
             let directory = self.root.join(format!("db-{namespace}"));
-            let result = Self::run(slot, move |store| {
-                if store.is_none() {
+            let result = Self::run(slot, move |entry| {
+                if entry.store.is_none() {
+                    if close && !preserve_reopen {
+                        entry.suspended_options = None;
+                    }
                     return Ok(DatabaseResponse::Unit);
                 }
+                let suspended_options = if close && preserve_reopen {
+                    entry.store.as_ref().map(|store| store.options.clone())
+                } else {
+                    None
+                };
                 // Use file time; track memory-only writes only if users need finer ordering.
                 let modified = database_modified(&directory).map_err(|error| {
                     DomainError::InternalError(format!(
                         "Read database {namespace} modification time: {error}"
                     ))
                 })?;
-                let result = maintain(store, &namespace, close);
+                let result = maintain(&mut entry.store, &namespace, close);
+                if close && result.is_ok() {
+                    entry.suspended_options = suspended_options;
+                }
                 // A transfer preparation must not make an old copy look newer, even on retry.
                 let restored = restore_database_modified(&directory, modified).map_err(|error| {
                     DomainError::InternalError(format!(
@@ -251,12 +298,18 @@ impl DatabaseBackend for TriviumDatabaseBackend {
             DatabaseRequest::Open { namespace, options } => self.open(namespace, options).await,
             DatabaseRequest::Close { namespace } => {
                 let slot = self.slot(&namespace)?;
-                Self::run(slot, move |store| maintain(store, &namespace, true)).await
+                Self::run(slot, move |entry| {
+                    let response = maintain(&mut entry.store, &namespace, true)?;
+                    entry.suspended_options = None;
+                    Ok(response)
+                })
+                .await
             }
             DatabaseRequest::ListNamespaces => {
                 let mut names = Vec::new();
                 for (name, slot) in self.slots()? {
-                    if slot.lock().await.is_some() {
+                    let entry = slot.lock().await;
+                    if entry.store.is_some() || entry.suspended_options.is_some() {
                         names.push(name);
                     }
                 }
@@ -267,8 +320,16 @@ impl DatabaseBackend for TriviumDatabaseBackend {
                 operation,
             } => {
                 let slot = self.slot(&namespace)?;
-                Self::run(slot, move |store| {
-                    let store = store.as_mut().ok_or_else(|| {
+                let path = self.namespace_path(&namespace);
+                Self::run(slot, move |entry| {
+                    if entry.store.is_none()
+                        && let Some(options) = entry.suspended_options.clone()
+                    {
+                        let reopened = Self::open_store(&namespace, &path, options, None)?;
+                        entry.store = Some(reopened);
+                        entry.suspended_options = None;
+                    }
+                    let store = entry.store.as_mut().ok_or_else(|| {
                         DomainError::NotFound(format!("Database {namespace} is not open"))
                     })?;
                     operations::execute(&mut store.database, &namespace, *operation)
@@ -276,9 +337,13 @@ impl DatabaseBackend for TriviumDatabaseBackend {
                 })
                 .await
             }
-            DatabaseRequest::FlushAll => self.maintain_all(false).await,
-            DatabaseRequest::CloseAll => self.maintain_all(true).await,
+            DatabaseRequest::FlushAll => self.maintain_all(false, false).await,
+            DatabaseRequest::CloseAll => self.maintain_all(true, false).await,
         }
+    }
+
+    async fn release_resources(&self) -> Result<(), DomainError> {
+        self.maintain_all(true, true).await.map(|_| ())
     }
 }
 

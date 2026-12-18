@@ -140,12 +140,14 @@ async fn next_stream_chunk(
                     idle_limit_secs = idle_limit.as_secs(),
                     "upstream stream idle timeout on iOS"
                 );
-                Err(tt_domain::models::upstream_failure::UpstreamFailure::network(
-                    tt_domain::models::upstream_failure::UPSTREAM_NETWORK_TIMEOUT,
-                    Some(sanitized),
-                    "tauritavern.error.network.timeout",
+                Err(
+                    tt_domain::models::upstream_failure::UpstreamFailure::network(
+                        tt_domain::models::upstream_failure::UPSTREAM_NETWORK_TIMEOUT,
+                        Some(sanitized),
+                        "tauritavern.error.network.timeout",
+                    )
+                    .into(),
                 )
-                .into())
             }
         }
     }

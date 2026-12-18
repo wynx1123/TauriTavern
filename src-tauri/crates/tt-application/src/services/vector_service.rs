@@ -57,6 +57,7 @@ impl VectorService {
 
     pub async fn release_resources(&self) {
         self.vector_repository.release_resources().await;
+        self.local_embedding_repository.release_resources().await;
     }
 
     /// KoboldCpp inserts and queries consume vectors already computed by `koboldcpp-embed`.
@@ -1249,5 +1250,85 @@ mod tests {
                     == "https://europe-west4-aiplatform.googleapis.com/v1/projects/vertex-project/locations/europe-west4"
                     && matches!(connection.credential, VertexAiCredential::ServiceAccount(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn release_resources_releases_vector_index_and_local_embedding_model() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Default)]
+        struct TrackingIndex {
+            released: AtomicBool,
+        }
+
+        #[async_trait]
+        impl VectorRepository for TrackingIndex {
+            async fn list_hashes(&self, _scope: &VectorScope) -> Result<Vec<i64>, DomainError> {
+                unimplemented!()
+            }
+            async fn upsert(
+                &self,
+                _scope: &VectorScope,
+                _records: Vec<VectorRecord>,
+            ) -> Result<(), DomainError> {
+                unimplemented!()
+            }
+            async fn delete_hashes(
+                &self,
+                _scope: &VectorScope,
+                _hashes: &[i64],
+            ) -> Result<(), DomainError> {
+                unimplemented!()
+            }
+            async fn query(
+                &self,
+                _scope: &VectorScope,
+                _embedding: Vec<f32>,
+                _limit: usize,
+            ) -> Result<Vec<VectorMatch>, DomainError> {
+                unimplemented!()
+            }
+            async fn purge_collection(&self, _collection_id: &str) -> Result<(), DomainError> {
+                unimplemented!()
+            }
+            async fn purge_all(&self) -> Result<(), DomainError> {
+                unimplemented!()
+            }
+            async fn release_resources(&self) {
+                self.released.store(true, Ordering::SeqCst);
+            }
+        }
+
+        #[derive(Default)]
+        struct TrackingLocalModel {
+            released: AtomicBool,
+        }
+
+        #[async_trait]
+        impl LocalEmbeddingRepository for TrackingLocalModel {
+            async fn embed(
+                &self,
+                _request: LocalEmbeddingRequest,
+            ) -> Result<Vec<Vec<f32>>, DomainError> {
+                unimplemented!()
+            }
+            async fn release_resources(&self) {
+                self.released.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let index = Arc::new(TrackingIndex::default());
+        let local_model = Arc::new(TrackingLocalModel::default());
+        let service = VectorService::new(
+            index.clone(),
+            Arc::new(RecordingEmbeddings::default()),
+            local_model.clone(),
+            Arc::new(ActiveSecrets(HashMap::new())),
+            resolve_ios_policy_activation_report(IosPolicyScope::Ignored, None, None).unwrap(),
+        );
+
+        service.release_resources().await;
+        assert!(index.released.load(Ordering::SeqCst));
+        assert!(local_model.released.load(Ordering::SeqCst));
     }
 }

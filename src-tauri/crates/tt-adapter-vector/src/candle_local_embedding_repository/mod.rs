@@ -149,4 +149,11 @@ impl LocalEmbeddingRepository for CandleLocalEmbeddingRepository {
             ))
         })
     }
+
+    async fn release_resources(&self) {
+        // Never block background/memory-warning trim if inference holds the read lock.
+        if let Ok(mut loaded) = self.loaded.try_write() {
+            *loaded = None;
+        }
+    }
 }

@@ -28,6 +28,12 @@ pub struct GenerationLifecycleTrimGuard {
     _guard: OwnedRwLockWriteGuard<()>,
 }
 
+struct StreamRunLeases {
+    lifecycle_cancel: watch::Receiver<bool>,
+    background: GenerationBackgroundLease,
+    _admission: OwnedRwLockReadGuard<()>,
+}
+
 pub struct GenerationRuntime {
     background: Option<Arc<dyn GenerationBackgroundRuntime>>,
     notifications_enabled: AtomicBool,
@@ -62,10 +68,6 @@ impl GenerationRuntime {
         self.background
             .as_ref()
             .is_some_and(|background| background.shows_progress_ui())
-    }
-
-    pub async fn has_running_streams(&self) -> bool {
-        self.streams.has_running().await
     }
 
     /// Acquires an exclusive, non-blocking lease for cleanup that must not race
@@ -146,18 +148,15 @@ impl GenerationRuntime {
             &stream_id,
             self.notice(quiet),
         );
+        let leases = StreamRunLeases {
+            lifecycle_cancel: cancel,
+            background,
+            _admission: admission,
+        };
         let runtime = self.clone();
         tokio::spawn(async move {
             runtime
-                .run_stream(
-                    stream_id,
-                    quiet,
-                    generate,
-                    cancel,
-                    background,
-                    on_interrupt,
-                    admission,
-                )
+                .run_stream(stream_id, quiet, generate, leases, on_interrupt)
                 .await;
         });
         Ok(())
@@ -180,14 +179,17 @@ impl GenerationRuntime {
         stream_id: String,
         quiet: bool,
         generate: F,
-        mut lifecycle_cancel: watch::Receiver<bool>,
-        mut background: GenerationBackgroundLease,
+        leases: StreamRunLeases,
         on_interrupt: Option<InterruptCleanup>,
-        _admission: OwnedRwLockReadGuard<()>,
     ) where
         F: FnOnce(GenerationStreamSender, GenerationCancelReceiver) -> Fut,
         Fut: Future<Output = Result<(), ApplicationError>> + Send + 'static,
     {
+        let StreamRunLeases {
+            mut lifecycle_cancel,
+            mut background,
+            _admission,
+        } = leases;
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<String>();
         let (stop_provider, provider_cancel) = watch::channel(false);
         let generation_task = tokio::spawn(generate(sender, provider_cancel));
@@ -398,11 +400,12 @@ mod tests {
             Ok::<_, ApplicationError>(())
         }));
 
-        let first_poll = poll_fn(|context| {
-            std::task::Poll::Ready(generation.as_mut().poll(context))
-        })
-        .await;
-        assert!(first_poll.is_pending(), "generation must wait for trim lease");
+        let first_poll =
+            poll_fn(|context| std::task::Poll::Ready(generation.as_mut().poll(context))).await;
+        assert!(
+            first_poll.is_pending(),
+            "generation must wait for trim lease"
+        );
 
         drop(trim);
         generation.await.unwrap();

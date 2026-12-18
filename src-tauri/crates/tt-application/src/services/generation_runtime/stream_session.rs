@@ -26,20 +26,6 @@ pub(super) struct StreamSessionRegistry {
 }
 
 impl StreamSessionRegistry {
-    pub(super) async fn has_running(&self) -> bool {
-        // Snapshot Arcs under a short read lock so we never hold the registry lock
-        // while awaiting individual session state mutexes.
-        let sessions: Vec<Arc<StreamSession>> = {
-            self.active.read().await.values().cloned().collect()
-        };
-        for session in sessions {
-            if session.is_running().await {
-                return true;
-            }
-        }
-        false
-    }
-
     pub(super) async fn register(
         &self,
         stream_id: &str,
@@ -174,10 +160,6 @@ impl StreamSession {
         } else {
             StreamAppendOutcome::Appended
         })
-    }
-
-    async fn is_running(&self) -> bool {
-        self.state.lock().await.status == GenerationStreamStatusDto::Running
     }
 
     async fn finish(&self) {
@@ -380,29 +362,5 @@ mod tests {
         session.close().await;
 
         assert!(*cancel.borrow());
-    }
-
-    #[tokio::test]
-    async fn has_running_ignores_done_error_and_closed_sessions() {
-        let registry = StreamSessionRegistry::default();
-        assert!(!registry.has_running().await);
-
-        let _cancel = registry.register("s1").await.unwrap();
-        assert!(registry.has_running().await);
-
-        registry.finish("s1").await;
-        assert!(!registry.has_running().await);
-
-        let _cancel2 = registry.register("s2").await.unwrap();
-        assert!(registry.has_running().await);
-        registry
-            .fail("s2", ApplicationError::InternalError("boom".into()))
-            .await;
-        assert!(!registry.has_running().await);
-
-        let _cancel3 = registry.register("s3").await.unwrap();
-        assert!(registry.has_running().await);
-        assert!(registry.close("s3").await);
-        assert!(!registry.has_running().await);
     }
 }

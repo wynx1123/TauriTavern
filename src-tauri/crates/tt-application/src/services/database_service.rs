@@ -31,6 +31,12 @@ impl DatabaseService {
         }
     }
 
+    /// Releases open database handles and caches while allowing transparent reopen on next use.
+    pub async fn release_resources(&self) -> Result<(), DomainError> {
+        let _guard = self.maintenance.write().await;
+        self.backend.release_resources().await
+    }
+
     /// Keep the guard through archive IO: flushing alone does not freeze live files.
     pub async fn prepare_archive(
         &self,
