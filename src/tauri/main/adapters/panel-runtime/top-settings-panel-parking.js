@@ -358,3 +358,64 @@ export function installTopSettingsPanelParking({ manager }) {
 
     return { pinnedSelectors: leftNavPinnedSelectors };
 }
+
+// Only first-party lazy list thumbnails. In particular, group_avatar_preview,
+// editable images and chat avatars have consumers that read their live URL.
+const avatarListImages = [
+    '#rm_print_characters_block > .character_select > .avatar > img',
+    '#rm_group_members > .group_member > .avatar > img',
+    '#rm_group_add_members > .group_member > .avatar > img',
+    '#user_avatar_block > .avatar-container > .avatar > img',
+].join(', ');
+
+/** @param {HTMLElement} panel */
+function bindListThumbnails(panel) {
+    /** @type {WeakMap<HTMLImageElement, string>} */
+    const sources = new WeakMap();
+    /** @param {boolean} open */
+    function sync(open) {
+        for (const image of panel.querySelectorAll(avatarListImages)) {
+            if (!(image instanceof HTMLImageElement)) continue;
+            const src = image.getAttribute('src');
+            if (open) {
+                const previous = sources.get(image);
+                if (previous && src === null && !image.hasAttribute('srcset')) image.setAttribute('src', previous);
+                sources.delete(image);
+            } else if ((src?.startsWith('/thumbnail?type=avatar&') || src?.startsWith('/thumbnail?type=persona&'))
+                && image.getAttribute('loading') === 'lazy' && !image.hasAttribute('srcset')) {
+                sources.set(image, src);
+                image.removeAttribute('src');
+            }
+        }
+    }
+    function project() {
+        if (isTopLevelDrawerOpen(panel)) sync(true);
+        // display remains visible until the last frame of a discrete close.
+        else if (getComputedStyle(panel).display === 'none') sync(false);
+    }
+    /** @param {TransitionEvent} event */
+    function onTransitionEnd(event) {
+        if (event.target === panel && event.propertyName === 'display' && !isTopLevelDrawerOpen(panel)) project();
+    }
+    const unsubscribe = subscribeDrawerState(panel, project);
+    panel.addEventListener('transitionend', onTransitionEnd);
+    project();
+    return () => {
+        unsubscribe();
+        panel.removeEventListener('transitionend', onTransitionEnd);
+        sync(true);
+    };
+}
+
+/**
+ * iOS with Panel Runtime enabled: while the character list or persona drawer is closed, remove
+ * the src of its lazy thumbnails so WebKit can drop their bitmaps, and put it back when the
+ * drawer opens. The rows, their listeners and the drawer itself stay in place.
+ * Not installed when `panel_runtime_profile` is `off`.
+ */
+export function installDrawerThumbnailRelease() {
+    const unsubscribers = Array.from(document.querySelectorAll('#right-nav-panel, #PersonaManagement'))
+        .filter(panel => panel instanceof HTMLElement)
+        .map(bindListThumbnails);
+    return () => { for (const unsubscribe of unsubscribers) unsubscribe(); };
+}

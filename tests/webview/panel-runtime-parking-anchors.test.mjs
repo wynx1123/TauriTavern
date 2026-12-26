@@ -4,7 +4,8 @@ import { frontendText, importFrontend } from '../helpers/frontend.mjs';
 const indexHtml = await frontendText('index.html');
 const { createEmbeddedRuntimeManager } = await importFrontend('tauri/main/services/embedded-runtime/embedded-runtime-manager.js');
 const { resolvePanelRuntimeProfile } = await importFrontend('tauri/main/services/panel-runtime/panel-runtime-profiles.js');
-const { installTopSettingsPanelParking } = await importFrontend('tauri/main/adapters/panel-runtime/top-settings-panel-parking.js');
+const { installTopSettingsPanelParking, installDrawerThumbnailRelease } = await importFrontend('tauri/main/adapters/panel-runtime/top-settings-panel-parking.js');
+const { setTopLevelDrawerOpen } = await importFrontend('scripts/drawers.js');
 const { activateApiConnectionsSubtreeGates } = await importFrontend('tauri/main/adapters/panel-runtime/api-connections-subtree-gates.js');
 
 // Assert against the shipped markup: index.html is merged from upstream periodically.
@@ -77,4 +78,41 @@ test('API connections gates keep the custom form for a saved custom source varia
     expect(document.getElementById('custom_model_id')).not.toBeNull();
     expect(document.getElementById('model_custom_select')).not.toBeNull();
     expect(document.getElementById('openai_form').children).toHaveLength(0);
+});
+
+test('iOS drawer thumbnail release drops closed list thumbnails and restores the current list', () => {
+    document.body.innerHTML = '<div id="top-settings-holder"><div class="drawer"><button class="drawer-toggle"></button>'
+        + '<nav class="drawer-content closedDrawer" style="display:none" id="right-nav-panel"><div id="rm_print_characters_block">'
+        + '<div class="character_select"><div class="avatar"><img loading="lazy"><img loading="lazy"></div></div></div>'
+        + '<div id="group_avatar_preview"><img loading="lazy"></div><iframe></iframe></nav></div>'
+        + '<div class="drawer"><button class="drawer-toggle"></button><div class="drawer-content openDrawer" id="PersonaManagement">'
+        + '<div id="user_avatar_block"><div class="avatar-container"><div class="avatar"><img loading="lazy"><img loading="lazy" srcset="custom.png"></div></div></div></div></div></div>';
+    const drawer = document.querySelector('nav');
+    const [first, second, preview] = drawer.querySelectorAll('img');
+    const persona = document.getElementById('PersonaManagement');
+    const [avatar, custom] = persona.querySelectorAll('img');
+    const page = drawer.querySelector('iframe').contentDocument;
+    const src = '/thumbnail?type=avatar&file=test';
+    first.src = second.src = preview.src = src;
+    const personaSrc = '/thumbnail?type=persona&list=true&file=test';
+    avatar.src = custom.src = personaSrc;
+    const dispose = installDrawerThumbnailRelease();
+    expect(first.hasAttribute('src')).toBe(false);
+    expect(preview.getAttribute('src')).toBe(src);
+    expect(avatar.getAttribute('src')).toBe(personaSrc);
+    persona.style.display = 'block';
+    setTopLevelDrawerOpen(persona, false);
+    expect(avatar.getAttribute('src')).toBe(personaSrc);
+    persona.style.display = 'none';
+    persona.dispatchEvent(new TransitionEvent('transitionend', { propertyName: 'display' }));
+    expect(avatar.hasAttribute('src')).toBe(false);
+    expect(custom.getAttribute('src')).toBe(personaSrc);
+    first.loading = 'eager';
+    second.src = '/thumbnail?type=avatar&file=new';
+    setTopLevelDrawerOpen(drawer, true);
+    expect(first.getAttribute('src')).toBe(src);
+    expect(second.getAttribute('src')).toBe('/thumbnail?type=avatar&file=new');
+    expect(drawer.querySelector('iframe').contentDocument).toBe(page);
+    dispose();
+    expect(avatar.getAttribute('src')).toBe(personaSrc);
 });
