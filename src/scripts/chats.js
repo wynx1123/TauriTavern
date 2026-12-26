@@ -1908,8 +1908,16 @@ export function registerFileConverter(mimeType, converter) {
 }
 
 export function addDOMPurifyHooks() {
-    // Allow target="_blank" in links
-    DOMPurify.addHook('afterSanitizeAttributes', function (node) {
+    DOMPurify.addHook('afterSanitizeAttributes', function (node, _, config) {
+        // Historical message images on iOS: set the policy before the HTML reaches the live document.
+        // The src stays in place; blob URLs and responsive images are left eager because their
+        // owner may revoke or reselect them as soon as rendering finishes.
+        if (config.MESSAGE_DEFER_IMAGES && node.nodeName === 'IMG' && !node.hasAttribute('loading')
+            && !/^\s*blob:/i.test(node.getAttribute('src') ?? '') && !node.hasAttribute('srcset') && !node.closest('picture')) {
+            node.setAttribute('loading', 'lazy');
+            if (!node.hasAttribute('decoding')) node.setAttribute('decoding', 'async');
+        }
+        // Allow target="_blank" in links
         if ('target' in node) {
             node.setAttribute('target', '_blank');
             node.setAttribute('rel', 'noopener');

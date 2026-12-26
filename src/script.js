@@ -3098,6 +3098,15 @@ export function getMediaIndex(mes) {
 }
 
 /**
+ * Historical attachments on iOS are mounted without forcing WebKit to fetch and decode them.
+ * The newest message stays eager so a fresh generation is shown at once.
+ * @param {number} messageId
+ */
+function deferHistoryMediaOnIos(messageId) {
+    return messageId >= 0 && messageId < chat.length - 1 && hostPlatform() === 'ios';
+}
+
+/**
  * Appends image or file to the message element.
  * @param {ChatMessage} mes Message object
  * @param {JQuery<HTMLElement>} messageElement Message element
@@ -3116,6 +3125,11 @@ export function appendMediaToMessage(mes, messageElement, scrollBehavior = SCROL
 
     const mediaBlocks = [];
     const mediaPromises = [];
+    // Deferred media may not load until scrolled into view, so it is never waited for.
+    const deferHistoryMedia = hasMedia && deferHistoryMediaOnIos(Number(messageElement.attr('mesid')));
+    const trackMedia = (/** @type {Promise<void>} */ promise) => {
+        if (!deferHistoryMedia) mediaPromises.push(promise);
+    };
 
     const chatHeight = (hasMedia || hasFiles) ? getChatScrollHeight() : 0;
     const scrollPosition = (hasMedia || hasFiles) ? getChatScrollTop() : 0;
@@ -3151,9 +3165,12 @@ export function appendMediaToMessage(mes, messageElement, scrollBehavior = SCROL
         template.attr('data-index', index);
 
         const image = template.find('.mes_img');
+        if (deferHistoryMedia) {
+            image.attr({ loading: 'lazy', decoding: 'async' });
+        }
         image.attr('src', attachment.url);
         image.attr('title', attachment.title || mes.extra.title || '');
-        mediaPromises.push(new Promise((resolve) => {
+        trackMedia(new Promise((resolve) => {
             function onLoad() {
                 image.removeAttr('alt');
                 image.removeClass('error');
@@ -3187,9 +3204,12 @@ export function appendMediaToMessage(mes, messageElement, scrollBehavior = SCROL
         template.attr('data-index', index);
 
         const video = template.find('.mes_video');
+        if (deferHistoryMedia) {
+            video.attr('preload', 'none');
+        }
         video.attr('src', attachment.url);
         video.attr('title', attachment.title || mes.extra.title || '');
-        mediaPromises.push(new Promise((resolve) => {
+        trackMedia(new Promise((resolve) => {
             function onLoad() {
                 resolve();
             }
@@ -3219,10 +3239,13 @@ export function appendMediaToMessage(mes, messageElement, scrollBehavior = SCROL
         const template = $('#message_audio_template .mes_audio_container').clone();
         template.attr('data-index', index);
         const audio = template.find('.mes_audio');
+        if (deferHistoryMedia) {
+            audio.attr('preload', 'metadata');
+        }
         audio.attr('src', attachment.url);
         audio.attr('title', attachment.title || mes.extra.title || '');
 
-        mediaPromises.push(new Promise((resolve) => {
+        trackMedia(new Promise((resolve) => {
             function onLoad() {
                 resolve();
             }
@@ -3306,6 +3329,8 @@ export function appendMediaToMessage(mes, messageElement, scrollBehavior = SCROL
                 };
                 if (element.readyState < HTMLMediaElement.HAVE_METADATA) {
                     element.addEventListener('loadedmetadata', () => restoreState(), { once: true });
+                    // A deferred history video would otherwise wait for play() forever.
+                    if (element.preload === 'none' && states.has(element.src)) element.preload = 'metadata';
                 } else {
                     restoreState();
                 }
@@ -3453,7 +3478,10 @@ function getMessageFormattingArgs(message, messageId) {
         isToolFloor || message.is_system,
         message.is_user,
         messageId,
-        message.extra?.uses_system_ui ? { MESSAGE_ALLOW_SYSTEM_UI: true } : {},
+        {
+            ...(message.extra?.uses_system_ui ? { MESSAGE_ALLOW_SYSTEM_UI: true } : {}),
+            ...(deferHistoryMediaOnIos(messageId) ? { MESSAGE_DEFER_IMAGES: true } : {}),
+        },
     ];
 }
 
