@@ -97,6 +97,32 @@ export const isOfficialExtension = (url) => {
 let requiresReload = false;
 let stateChanged = false;
 let saveMetadataTimeout = null;
+/** @type {any[] | null} */
+let primedQuickReplyPresets = null;
+
+/**
+ * Primes the Quick Reply presets received in the startup settings snapshot so
+ * the Quick Reply extension does not fetch the full `/api/settings/get` payload again.
+ * @param {any[] | null | undefined} snapshot
+ */
+export function primeQuickReplyPresetsSnapshot(snapshot) {
+    primedQuickReplyPresets = Array.isArray(snapshot) ? snapshot : null;
+}
+
+/**
+ * Takes the primed Quick Reply presets snapshot. Each snapshot is handed out at most once.
+ * @returns {any[] | null}
+ */
+export function consumeQuickReplyPresetsSnapshot() {
+    const snapshot = primedQuickReplyPresets;
+    primedQuickReplyPresets = null;
+    return snapshot;
+}
+
+/** Drops a primed Quick Reply snapshot that no active extension consumed. */
+export function releaseQuickReplyPresetsSnapshot() {
+    primedQuickReplyPresets = null;
+}
 
 export function cancelDebouncedMetadataSave() {
     if (saveMetadataTimeout) {

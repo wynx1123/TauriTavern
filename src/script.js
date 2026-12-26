@@ -293,7 +293,7 @@ import {
 } from './scripts/utils.js';
 import { debounce_timeout, GENERATION_TYPE_TRIGGERS, IGNORE_SYMBOL, inject_ids, MEDIA_DISPLAY, MEDIA_SOURCE, MEDIA_TYPE, OVERSWIPE_BEHAVIOR, SCROLL_BEHAVIOR, SWIPE_DIRECTION, SWIPE_SOURCE, SWIPE_STATE } from './scripts/constants.js';
 
-import { activateDeferredThirdPartyExtensions, activateRequiredChatSurfaceExtensions, activateStartupSystemExtensions, applyExtensionSettings, cancelDebouncedMetadataSave, ChatSurfaceRendererConflictError, doDailyExtensionUpdatesCheck, extension_settings, initExtensions, isCodeRenderDelegatedToThirdPartyRenderer, runGenerationInterceptors, startOfflineExtensionsDiscovery } from './scripts/extensions.js';
+import { activateDeferredThirdPartyExtensions, activateRequiredChatSurfaceExtensions, activateStartupSystemExtensions, applyExtensionSettings, cancelDebouncedMetadataSave, ChatSurfaceRendererConflictError, doDailyExtensionUpdatesCheck, extension_settings, initExtensions, isCodeRenderDelegatedToThirdPartyRenderer, primeQuickReplyPresetsSnapshot, releaseQuickReplyPresetsSnapshot, runGenerationInterceptors, startOfflineExtensionsDiscovery } from './scripts/extensions.js';
 import { CONNECT_API_MAP, executeSlashCommandsOnChatInput, initDefaultSlashCommands, initSlashCommandAutoComplete, isExecutingCommandsFromChatInput, pauseScriptExecution, stopScriptExecution, UNIQUE_APIS } from './scripts/slash-commands.js';
 import { initMacroAutoComplete } from './scripts/autocomplete/MacroAutoComplete.js';
 import {
@@ -1254,6 +1254,15 @@ async function firstLoadInit() {
         await initPresetManager();
         await initSystemMessages();
         await applySettingsSnapshot(settingsSnapshot);
+        primeQuickReplyPresetsSnapshot(settingsSnapshot?.quickReplyPresets);
+        // The parsed settings now belong to their live owners. Release the duplicate JSON text
+        // before avatars, chats and extensions start building their own working sets.
+        if (typeof settingsSnapshot?.settings === 'string') {
+            settingsSnapshot.settings = '';
+        }
+        if (settingsSnapshot && 'quickReplyPresets' in settingsSnapshot) {
+            settingsSnapshot.quickReplyPresets = null;
+        }
         void prefetchBackgrounds();
         syncMobileImmersiveFullscreenUi();
         initKeyboard();
@@ -1314,6 +1323,9 @@ async function firstLoadInit() {
                 doDailyExtensionUpdatesCheck();
             }
         }
+        // Quick Reply consumes the snapshot during system extension activation. When it is
+        // disabled (or extensions are off) nothing does, so drop it here instead of keeping it alive.
+        releaseQuickReplyPresetsSnapshot();
 
         if (isChatVirtualizationEnabled()) {
             try {

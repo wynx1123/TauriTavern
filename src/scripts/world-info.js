@@ -2215,7 +2215,8 @@ export async function showWorldEditor(name) {
 }
 
 export async function updateWorldInfoList() {
-    const result = await fetch('/api/settings/get', {
+    // Only the book names are needed; /api/settings/get would serialize the whole settings document.
+    const result = await fetch('/api/worldinfo/list', {
         method: 'POST',
         headers: getRequestHeaders(),
         body: JSON.stringify({}),
@@ -2224,7 +2225,9 @@ export async function updateWorldInfoList() {
     if (result.ok) {
         const data = await result.json();
         const editorSelected = String($('#world_editor_select').find(':selected').text());
-        world_names = data.world_names?.length ? data.world_names : [];
+        world_names = Array.isArray(data)
+            ? data.map(item => (typeof item === 'string' ? item : item?.file_id)).filter(Boolean)
+            : [];
         $('#world_info').find('option[value!=""]').remove();
         $('#world_editor_select').find('option[value!=""]').remove();
 
