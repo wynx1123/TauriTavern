@@ -67,6 +67,11 @@ export function buildTauriTavernSettingsUpdate(initial, draft) {
         throw new TypeError('Cold swipes setting must be a boolean');
     }
     const hasColdSwipesChange = nextColdSwipesEnabled !== initial.coldSwipesEnabled;
+    const nextIosOffscreenImageReleaseEnabled = draft.iosOffscreenImageReleaseEnabled;
+    if (typeof nextIosOffscreenImageReleaseEnabled !== 'boolean') {
+        throw new TypeError('Release offscreen chat images (iOS) setting must be a boolean');
+    }
+    const hasIosOffscreenImageReleaseEnabledChange = nextIosOffscreenImageReleaseEnabled !== initial.iosOffscreenImageReleaseEnabled;
     const nextChatVirtualizationEnabled = draft.chatVirtualizationEnabled;
     if (typeof nextChatVirtualizationEnabled !== 'boolean') {
         throw new TypeError('Chat virtualization setting must be a boolean');
@@ -155,6 +160,7 @@ export function buildTauriTavernSettingsUpdate(initial, draft) {
         embeddedRuntimeProfile: hasEmbeddedRuntimeChange,
         chatVirtualizationEnabled: hasChatVirtualizationEnabledChange,
         coldSwipesEnabled: hasColdSwipesChange,
+        iosOffscreenImageReleaseEnabled: hasIosOffscreenImageReleaseEnabledChange,
         codeMirrorEditorEnabled: hasCodeMirrorEditorEnabledChange,
         chatBackups: hasChatBackupsChange,
         closeToTrayOnClose: hasCloseToTrayOnCloseChange,
@@ -177,6 +183,9 @@ export function buildTauriTavernSettingsUpdate(initial, draft) {
     }
     if (hasColdSwipesChange) {
         patch.cold_swipes_enabled = nextColdSwipesEnabled;
+    }
+    if (hasIosOffscreenImageReleaseEnabledChange) {
+        patch.ios_offscreen_image_release_enabled = nextIosOffscreenImageReleaseEnabled;
     }
     if (hasChatVirtualizationEnabledChange) {
         patch.chat_virtualization_enabled = nextChatVirtualizationEnabled;
@@ -255,6 +264,7 @@ export function buildTauriTavernSettingsUpdate(initial, draft) {
             embeddedRuntimeProfile: nextEmbeddedRuntimeProfile,
             chatVirtualizationEnabled: nextChatVirtualizationEnabled,
             coldSwipesEnabled: nextColdSwipesEnabled,
+            iosOffscreenImageReleaseEnabled: nextIosOffscreenImageReleaseEnabled,
             codeMirrorEditorEnabled: nextCodeMirrorEditorEnabled,
             chatBackups: {
                 automaticEnabled: nextChatBackupAutomaticEnabled,
